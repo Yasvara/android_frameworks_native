@@ -38,6 +38,11 @@ using android::hardware::graphics::common::V1_2::BufferUsage;
  * https://community.arm.com/cfs-file/__key/communityserver-blogs-components-weblogfiles/00-00-00-20-66/siggraph2015_2D00_mmg_2D00_marius_2D00_notes.pdf
  * It uses fixed blur radii in the downsampling passes to minimize aliasing, and dynamic radii
  * in the upsampling passes to produce sufficiently smooth blurs and support animation.
+ *
+ * Yasvara Kaca Engine extension: when a Kaca archetype is active, dispatches the zero-drift
+ * ceil-halved C1 Dual-Kawase R8 pyramid (planned by `libyasvara_kaca_rs`) ending at half-res
+ * L=1 (0.5x) with hardware `kSrcOver` Hermite inter-octave blending. When Stock AOSP is active,
+ * runs the upstream path with 1 relaxed atomic check and 0 extra allocations.
  */
 class KawaseBlurDualFilterV2 : public BlurFilter {
 public:
@@ -53,6 +58,8 @@ public:
     sk_sp<SkImage> generateTemporaryImage(SkiaGpuContext* context, const DisplaySettings& display,
                                           const uint32_t radius, const sk_sp<SkImage> blurInput,
                                           const SkRect& blurRect) const override;
+
+    float getOutputInverseScale() const override { return mLastOutputInvScale; }
 
     bool areBuffersPreallocated(const SkiaGpuContext* context, ui::Size displaySize) const override;
     // Note: the buffer preallocation code path is never enabled for the unprotected context on
@@ -71,7 +78,13 @@ private:
     sk_sp<SkRuntimeEffect> mHalfResDownSampleBlurEffect;
     sk_sp<SkRuntimeEffect> mUpSampleBlurEffect;
 
-    AutoBackendTexture::CleanupManager mTextureCleanupMgr GUARDED_BY(mRenderingMutex);
+    // Prewarmed Yasvara Kaca zero-drift R8 Dual-Kawase pyramid effects.
+    sk_sp<SkRuntimeEffect> mKacaDownEffect;
+    sk_sp<SkRuntimeEffect> mKacaUpEffect;
+
+    mutable float mLastOutputInvScale = kInverseInputScale;
+
+    mutable AutoBackendTexture::CleanupManager mTextureCleanupMgr GUARDED_BY(mRenderingMutex);
     // Mutex guarding rendering operations, so that internal state related to
     // rendering that is potentially modified by multiple threads is guaranteed thread-safe.
     mutable std::mutex mRenderingMutex;
@@ -79,6 +92,26 @@ private:
     std::shared_ptr<AutoBackendTexture::LocalRef> mProtectedTextures[kMaxSurfaces];
     ui::Size mUnprotectedDisplaySize;
     ui::Size mProtectedDisplaySize;
+
+    // Lazily preallocated ceil-halved L1..L4 surfaces (0.5x..0.0625x) for Graphite/protected Kaca.
+    mutable std::shared_ptr<AutoBackendTexture::LocalRef> mKacaUnprotectedTextures[kMaxSurfaces];
+    mutable std::shared_ptr<AutoBackendTexture::LocalRef> mKacaProtectedTextures[kMaxSurfaces];
+    mutable ui::Size mKacaUnprotectedDisplaySize;
+    mutable ui::Size mKacaProtectedDisplaySize;
+
+    sk_sp<SkImage> generateKacaTemporaryImage(SkiaGpuContext* context,
+                                              const DisplaySettings& display,
+                                              const uint32_t blurRadius,
+                                              const sk_sp<SkImage>& input,
+                                              const SkRect& blurRect,
+                                              const YasKacaConfig& cfg) const;
+
+    void ensureKacaPreallocatedLocked(SkiaGpuContext* context, ui::Size size) const
+            REQUIRES(mRenderingMutex);
+
+    void kacaPassInto(const sk_sp<SkSurface>& drawSurface, sk_sp<SkShader> input,
+                      const SkMatrix& localMatrix, float offset, float clampMaxX, float clampMaxY,
+                      float alpha, bool isUpsample) const;
 
     void blurInto(const sk_sp<SkSurface>& drawSurface, const int destWidth,
                   const sk_sp<SkImage>& readImage, const SkIRect& srcRect,

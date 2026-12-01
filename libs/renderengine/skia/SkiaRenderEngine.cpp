@@ -1000,14 +1000,25 @@ void SkiaRenderEngine::drawLayersInternal(
                 layer.postProcessTarget == LayerSettings::SampleTarget::Behind) {
                 requiresCompositionLayer = true;
             }
-            if (layer.backgroundBlurRadius > 0 &&
-                layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                requiresCompositionLayer = true;
-            }
+            uint32_t minRegionRadius = UINT32_MAX;
+            bool hasRoundedRegions = false;
             for (auto region : layer.blurRegions) {
-                if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                    requiresCompositionLayer = true;
+                if (region.blurRadius < minRegionRadius) {
+                    minRegionRadius = region.blurRadius;
                 }
+                if (region.cornerRadiusTLX > 1.0f || region.cornerRadiusTLY > 1.0f ||
+                    region.cornerRadiusTRX > 1.0f || region.cornerRadiusTRY > 1.0f ||
+                    region.cornerRadiusBLX > 1.0f || region.cornerRadiusBLY > 1.0f ||
+                    region.cornerRadiusBRX > 1.0f || region.cornerRadiusBRY > 1.0f) {
+                    hasRoundedRegions = true;
+                }
+            }
+            if (mBlurFilter->needsSharpBackdrop(static_cast<uint32_t>(
+                                                        std::max(0, layer.backgroundBlurRadius)),
+                                                hasRoundedRegions,
+                                                layer.blurRegions.empty() ? UINT32_MAX
+                                                                          : minRegionRadius)) {
+                requiresCompositionLayer = true;
             }
             if (requiresCompositionLayer) {
                 activeSurface = dstSurface->makeSurface(dstSurface->imageInfo());
@@ -1135,16 +1146,23 @@ void SkiaRenderEngine::drawLayersInternal(
                 // if multiple layers have blur, then we need to take a snapshot now because
                 // only the lowest layer will have blurImage populated earlier
                 if (!blurInput) {
-                    bool requiresCrossFadeWithBlurInput = false;
-                    if (layer.backgroundBlurRadius > 0 &&
-                        layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                        requiresCrossFadeWithBlurInput = true;
-                    }
+                    uint32_t minRegionRadius = UINT32_MAX;
+                    bool hasRoundedRegions = false;
                     for (auto region : layer.blurRegions) {
-                        if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                            requiresCrossFadeWithBlurInput = true;
+                        if (region.blurRadius < minRegionRadius) {
+                            minRegionRadius = region.blurRadius;
+                        }
+                        if (region.cornerRadiusTLX > 1.0f || region.cornerRadiusTLY > 1.0f ||
+                            region.cornerRadiusTRX > 1.0f || region.cornerRadiusTRY > 1.0f ||
+                            region.cornerRadiusBLX > 1.0f || region.cornerRadiusBLY > 1.0f ||
+                            region.cornerRadiusBRX > 1.0f || region.cornerRadiusBRY > 1.0f) {
+                            hasRoundedRegions = true;
                         }
                     }
+                    const bool requiresCrossFadeWithBlurInput = mBlurFilter->needsSharpBackdrop(
+                            static_cast<uint32_t>(std::max(0, layer.backgroundBlurRadius)),
+                            hasRoundedRegions,
+                            layer.blurRegions.empty() ? UINT32_MAX : minRegionRadius);
                     if (requiresCrossFadeWithBlurInput) {
                         // If we require cross fading with the blur input, we need to make sure we
                         // make a copy of the surface to the image since we will be writing to the
@@ -1189,25 +1207,40 @@ void SkiaRenderEngine::drawLayersInternal(
                         }
                     }
 
+                    const float regionZoomScale =
+                            layer.backgroundBlurRadius > 0 ? layer.backgroundBlurScale : 1.0f;
                     const auto drawRegion =
-                            [this, canvas, &blurRect,
-                             &blurInput](const sk_sp<SkImage>& temporaryBlurredImage,
-                                         const BlurRegion& region) {
+                            [this, canvas, &blurRect, &blurInput,
+                             regionZoomScale](const sk_sp<SkImage>& temporaryBlurredImage,
+                                              const BlurRegion& region) {
                                 mBlurFilter->drawBlurRegion(canvas, getBlurRRect(region),
-                                                            region.blurRadius, 1.0f, region.alpha,
-                                                            blurRect, temporaryBlurredImage,
-                                                            blurInput);
+                                                            region.blurRadius, regionZoomScale,
+                                                            region.alpha, blurRect,
+                                                            temporaryBlurredImage, blurInput);
                             };
 
                     // Reuse existing temporaryBlurredImage from background blur for any regions
-                    // with the same blur radius.
-                    if (temporaryBlurredImage != nullptr &&
-                        regionsPerRadius.contains(layer.backgroundBlurRadius)) {
-                        for (const BlurRegion& region :
-                             regionsPerRadius.get(layer.backgroundBlurRadius)->get()) {
-                            drawRegion(temporaryBlurredImage, region);
+                    // with the same blur radius — and when Yasvara Kaca is active, reuse it for
+                    // ALL same-layer regions (QS tiles + cached notification views whose cached
+                    // DisplayList didn't redraw on a velocity frame), guaranteeing 0 2nd-pyramid
+                    // GPU spikes while locking every surface's blur 1:1 to the shade backdrop!
+                    if (temporaryBlurredImage != nullptr) {
+                        const bool kacaActive = mBlurFilter->isKacaPyramidActive();
+                        std::vector<uint32_t> reusedRadii;
+                        for (const auto& [radius, regions] : regionsPerRadius) {
+                            if (radius == static_cast<uint32_t>(layer.backgroundBlurRadius) ||
+                                kacaActive) {
+                                for (BlurRegion region : regions) {
+                                    region.blurRadius =
+                                            static_cast<uint32_t>(layer.backgroundBlurRadius);
+                                    drawRegion(temporaryBlurredImage, region);
+                                }
+                                reusedRadii.push_back(radius);
+                            }
                         }
-                        regionsPerRadius.erase(layer.backgroundBlurRadius);
+                        for (uint32_t r : reusedRadii) {
+                            regionsPerRadius.erase(r);
+                        }
                     }
 
                     // Draw remaining regions for each blur radius.

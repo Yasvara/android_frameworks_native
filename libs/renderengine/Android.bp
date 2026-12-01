@@ -157,6 +157,9 @@ cc_library_static {
         ":librenderengine_threaded_sources",
         ":librenderengine_skia_sources",
     ],
+    whole_static_libs: [
+        "libyasvara_kaca_rs",
+    ],
     header_libs: [
         "libtonemap_headers",
     ],

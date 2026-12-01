@@ -25,6 +25,7 @@
 #include <SkData.h>
 #include <SkImage.h>
 #include <SkImageInfo.h>
+#include <SkM44.h>
 #include <SkPaint.h>
 #include <SkRRect.h>
 #include <SkRect.h>
@@ -122,6 +123,55 @@ const SkString kEffectSource_KawaseBlurDualFilterV2_UpSampleBlurEffect(R"(
     }
 )");
 
+// ── Yasvara Kaca R8 Zero-Drift Dual-Kawase Pyramid Shaders (FP16 ALU) ───────────────────────
+// 5-tap exact 2.0x downsample with sub-texel clamp (W0 - 0.5) / 2^l to prevent odd-octave UV drift
+// and unused-padding bleed on preallocated ceil-halved textures.
+const SkString kEffectSource_KacaDualFilter_DownSampleEffect(R"(
+    uniform shader child;
+    uniform float in_offset;
+    uniform float2 in_clampMax;
+
+    half4 main(float2 xy) {
+        float2 uv = xy * 2.0;
+        float2 d = float2(in_offset);
+        float2 lo = float2(0.5);
+        half3 c = child.eval(clamp(uv, lo, in_clampMax)).rgb * half(4.0);
+        c += child.eval(clamp(uv - d, lo, in_clampMax)).rgb;
+        c += child.eval(clamp(uv + d, lo, in_clampMax)).rgb;
+        c += child.eval(clamp(uv + float2(d.x, -d.y), lo, in_clampMax)).rgb;
+        c += child.eval(clamp(uv + float2(-d.x, d.y), lo, in_clampMax)).rgb;
+        return half4(c * half(0.125), half(1.0));
+    }
+)");
+
+// 8-tap tent exact 0.5x upsample with precomputed weighted crossfade so the final L_high pass
+// blends directly onto L_low via hardware SkBlendMode::kSrcOver (saves 1 FBO + 1 full GPU pass!).
+const SkString kEffectSource_KacaDualFilter_UpSampleEffect(R"(
+    uniform shader child;
+    uniform float in_offset;
+    uniform float2 in_clampMax;
+    uniform float in_crossFade;
+    uniform float in_weightedCrossFade;
+
+    half4 main(float2 xy) {
+        float2 uv = xy * 0.5;
+        float2 d = float2(0.5 * in_offset);
+        float2 d2 = d * 2.0;
+        float2 lo = float2(0.5);
+
+        half3 c = child.eval(clamp(uv + float2(-d2.x, 0.0), lo, in_clampMax)).rgb;
+        c += child.eval(clamp(uv + float2( d2.x, 0.0), lo, in_clampMax)).rgb;
+        c += child.eval(clamp(uv + float2(0.0, -d2.y), lo, in_clampMax)).rgb;
+        c += child.eval(clamp(uv + float2(0.0,  d2.y), lo, in_clampMax)).rgb;
+        c += child.eval(clamp(uv + float2(-d.x,  d.y), lo, in_clampMax)).rgb * half(2.0);
+        c += child.eval(clamp(uv + float2( d.x,  d.y), lo, in_clampMax)).rgb * half(2.0);
+        c += child.eval(clamp(uv + float2(-d.x, -d.y), lo, in_clampMax)).rgb * half(2.0);
+        c += child.eval(clamp(uv + float2( d.x, -d.y), lo, in_clampMax)).rgb * half(2.0);
+
+        return half4(c * half(in_weightedCrossFade), half(in_crossFade));
+    }
+)");
+
 KawaseBlurDualFilterV2::KawaseBlurDualFilterV2(RuntimeEffectManager& effectManager)
       : BlurFilter(effectManager) {
     mQuarterResDownSampleBlurEffect =
@@ -129,6 +179,159 @@ KawaseBlurDualFilterV2::KawaseBlurDualFilterV2(RuntimeEffectManager& effectManag
     mHalfResDownSampleBlurEffect =
             effectManager.mKnownEffects[kKawaseBlurDualFilterV2_HalfResDownSampleBlurEffect];
     mUpSampleBlurEffect = effectManager.mKnownEffects[kKawaseBlurDualFilterV2_UpSampleBlurEffect];
+    mKacaDownEffect = effectManager.mKnownEffects[kKacaDualFilter_DownSampleEffect];
+    mKacaUpEffect = effectManager.mKnownEffects[kKacaDualFilter_UpSampleEffect];
+}
+
+void KawaseBlurDualFilterV2::kacaPassInto(const sk_sp<SkSurface>& drawSurface, sk_sp<SkShader> input,
+                                          const SkMatrix& localMatrix, const float offset,
+                                          const float clampMaxX, const float clampMaxY,
+                                          const float alpha, const bool isUpsample) const {
+    if (!localMatrix.isIdentity()) {
+        input = input->makeWithLocalMatrix(localMatrix);
+    }
+    SkRuntimeShaderBuilder builder(isUpsample ? mKacaUpEffect : mKacaDownEffect);
+    builder.child("child") = std::move(input);
+    builder.uniform("in_offset") = offset;
+    builder.uniform("in_clampMax") = SkV2{clampMaxX, clampMaxY};
+    if (isUpsample) {
+        builder.uniform("in_crossFade") = alpha;
+        builder.uniform("in_weightedCrossFade") = alpha * (1.0f / 12.0f);
+    }
+    SkPaint paint;
+    paint.setShader(builder.makeShader(nullptr));
+    paint.setBlendMode(alpha == 1.0f ? SkBlendMode::kSrc : SkBlendMode::kSrcOver);
+    drawSurface->getCanvas()->drawPaint(paint);
+}
+
+void KawaseBlurDualFilterV2::ensureKacaPreallocatedLocked(SkiaGpuContext* context,
+                                                          ui::Size size) const {
+    const bool isProtected = context->supportsProtectedContent();
+    auto& texturesRef = isProtected ? mKacaProtectedTextures : mKacaUnprotectedTextures;
+    ui::Size& displaySizeRef = isProtected ? mKacaProtectedDisplaySize : mKacaUnprotectedDisplaySize;
+    if (texturesRef[0] != nullptr && size.width <= displaySizeRef.width &&
+        size.height <= displaySizeRef.height) {
+        return;
+    }
+
+    const uint64_t usageFlags = isProtected ? kProtectedUsageFlags : kUnprotectedUsageFlags;
+    const int32_t side = std::max(size.width, size.height);
+    displaySizeRef = ui::Size(side, side);
+    int32_t dim = side;
+    for (int i = 0; i < kMaxSurfaces; i++) {
+        dim = std::max(1, (dim + 1) >> 1);
+        sp<GraphicBuffer> buffer = sp<GraphicBuffer>::make(dim, dim, PIXEL_FORMAT_RGBA_8888, 1,
+                                                           usageFlags, "YasvaraKacaDualFilter");
+        LOG_THREAD_STATE_AND_CRASH_IF(buffer->initCheck() != OK,
+                                      "Failed to preallocate Kaca blur surface i=%d (%dx%d): %s",
+                                      i, dim, dim, statusToString(buffer->initCheck()).c_str());
+        std::unique_ptr<SkiaBackendTexture> backendTexture =
+                context->makeBackendTexture(buffer->toAHardwareBuffer(), true);
+        texturesRef[i] = std::make_shared<AutoBackendTexture::LocalRef>(std::move(backendTexture),
+                                                                        mTextureCleanupMgr);
+    }
+}
+
+sk_sp<SkImage> KawaseBlurDualFilterV2::generateKacaTemporaryImage(
+        SkiaGpuContext* context, const DisplaySettings& display, const uint32_t blurRadius,
+        const sk_sp<SkImage>& input, const SkRect& blurRect, const YasKacaConfig& cfg) const {
+    SFTRACE_NAME("YasvaraKacaPyramid");
+
+    SkIRect targetBlurRect;
+    blurRect.roundIn(&targetBlurRect);
+    const uint32_t srcW = static_cast<uint32_t>(std::max(1, targetBlurRect.width()));
+    const uint32_t srcH = static_cast<uint32_t>(std::max(1, targetBlurRect.height()));
+
+    YasKacaPyramidPlan plan{};
+    yasvara_kaca_plan_pyramid(srcW, srcH, blurRadius, &cfg, &plan);
+    mLastOutputInvScale = plan.output_inv_scale; // 2.0f (half-res L=1)
+
+    const bool skipLow = plan.octave_blend_weight >= 0.995f && plan.level_high > plan.level_low;
+    const bool skipHigh = plan.octave_blend_weight <= 0.005f || plan.level_high <= plan.level_low;
+    const bool doBlend = !skipLow && !skipHigh;
+    const uint32_t maxNeededLevel = skipHigh ? plan.level_low : plan.level_high; // in [1..4]
+
+    const bool isProtected = context->supportsProtectedContent();
+    const bool usesPreallocated =
+            FlagManager::getInstance().window_blur_kawase2_preallocate_buffers() &&
+            (isProtected ||
+             context->getBackend_onlyUseForCriticalWorkarounds() ==
+                     RenderEngine::SkiaBackend::Graphite);
+
+    // Downsample surfaces[0..3] map to L=1 (0.5x), L=2 (0.25x), L=3 (0.125x), L=4 (0.0625x).
+    sk_sp<SkSurface> downSurfs[kMaxSurfaces];
+    if (usesPreallocated) {
+        std::lock_guard<std::mutex> lock(mRenderingMutex);
+        const ui::Size reqSize = display.physicalDisplay.isEmpty()
+                ? ui::Size(static_cast<int32_t>(srcW), static_cast<int32_t>(srcH))
+                : display.physicalDisplay.getSize();
+        ensureKacaPreallocatedLocked(context, reqSize);
+        auto& texRef = isProtected ? mKacaProtectedTextures : mKacaUnprotectedTextures;
+        for (uint32_t i = 0; i < maxNeededLevel; ++i) {
+            downSurfs[i] = texRef[i]->getOrCreateSurface(display.outputDataspace);
+        }
+    } else {
+        for (uint32_t i = 0; i < maxNeededLevel; ++i) {
+            downSurfs[i] = context->createRenderTarget(
+                    input->imageInfo().makeWH(plan.level_width[i], plan.level_height[i]));
+            LOG_THREAD_STATE_AND_CRASH_IF(!downSurfs[i], "%s: Failed to create Kaca level %u",
+                                          __func__, i + 1);
+        }
+    }
+
+    const SkSamplingOptions linear(SkFilterMode::kLinear, SkMipmapMode::kNone);
+
+    // 1. Shared zero-drift downsample chain: input -> L1 -> ... -> maxNeededLevel.
+    const float downOffset = skipHigh
+            ? plan.offset_low
+            : (skipLow ? plan.offset_high
+                       : (plan.offset_low +
+                          (plan.offset_high - plan.offset_low) * plan.octave_blend_weight));
+    {
+        // Translate input coordinates so (0, 0) maps to (blurRect.fLeft, blurRect.fTop).
+        SkMatrix srcMatrix = SkMatrix::Translate(-blurRect.fLeft, -blurRect.fTop);
+        auto srcShader = input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, linear);
+        const float srcClampX = static_cast<float>(srcW) - 0.5f;
+        const float srcClampY = static_cast<float>(srcH) - 0.5f;
+        kacaPassInto(downSurfs[0], std::move(srcShader), srcMatrix, downOffset, srcClampX,
+                     srcClampY, 1.0f, /*isUpsample=*/false);
+    }
+    for (uint32_t i = 1; i < maxNeededLevel; ++i) {
+        auto prevImg = downSurfs[i - 1]->makeTemporaryImage();
+        auto prevShader = prevImg->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, linear);
+        kacaPassInto(downSurfs[i], std::move(prevShader), SkMatrix::I(), downOffset,
+                     plan.level_clamp_max_x[i - 1], plan.level_clamp_max_y[i - 1], 1.0f,
+                     /*isUpsample=*/false);
+    }
+
+    // In-place reconstruction back into L=1 (`downSurfs[0]`): reuses `downSurfs[lvl - 1]` with
+    // ZERO extra intermediate RenderTarget allocations! Safe when reconstructing L_low then L_high
+    // because L_low only overwrites indices `< level_low - 1`, leaving `downSurfs[level_high - 1]`
+    // completely intact for the subsequent L_high pass.
+    auto upsampleToL1InPlace = [&](uint32_t startLevel, float offset, float finalAlpha) {
+        for (uint32_t lvl = startLevel - 1; lvl >= 1; --lvl) {
+            const bool isFinal = (lvl == 1);
+            auto srcImg = downSurfs[lvl]->makeTemporaryImage();
+            auto srcShader = srcImg->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, linear);
+            kacaPassInto(downSurfs[lvl - 1], std::move(srcShader), SkMatrix::I(), offset,
+                         plan.level_clamp_max_x[lvl], plan.level_clamp_max_y[lvl],
+                         isFinal ? finalAlpha : 1.0f, /*isUpsample=*/true);
+        }
+    };
+
+    // 2. Reconstruct L_low into downSurfs[0] (L=1) unless L_high is already at 100% weight.
+    if (!skipLow && plan.level_low >= 2) {
+        upsampleToL1InPlace(plan.level_low, plan.offset_low, 1.0f);
+    }
+
+    // 3. Reconstruct L_high into downSurfs[0]: kSrc when skipLow (100%), or kSrcOver Hermite blend.
+    if (skipLow && plan.level_high >= 2) {
+        upsampleToL1InPlace(plan.level_high, plan.offset_high, 1.0f);
+    } else if (doBlend) {
+        upsampleToL1InPlace(plan.level_high, plan.offset_high, plan.octave_blend_weight);
+    }
+
+    return downSurfs[0]->makeTemporaryImage();
 }
 
 void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, const int destWidth,
@@ -199,6 +402,13 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(SkiaGpuContext* co
                                                               const uint32_t blurRadius,
                                                               const sk_sp<SkImage> input,
                                                               const SkRect& blurRect) const {
+    // Yasvara Kaca fast-path check: 1 relaxed atomic load when Stock AOSP is active.
+    const YasKacaConfig kacaCfg = getLiveKacaConfig();
+    if (yasvara_kaca_uses_r8_pyramid(&kacaCfg) && mKacaDownEffect && mKacaUpEffect) {
+        return generateKacaTemporaryImage(context, display, blurRadius, input, blurRect, kacaCfg);
+    }
+    mLastOutputInvScale = kInverseInputScale;
+
     // Apply a conversion factor of (1 / sqrt(3)) to match Skia's built-in blur as used by
     // RenderEffect. See the comment in SkBlurMask.cpp for reasoning behind this.
     const float radius = blurRadius * 0.57735f;

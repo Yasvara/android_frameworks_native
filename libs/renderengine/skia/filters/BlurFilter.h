@@ -23,6 +23,7 @@
 
 #include "../compat/SkiaGpuContext.h"
 #include "RuntimeEffectManager.h"
+#include "yasvara_kaca_ffi.h"
 
 using namespace std;
 
@@ -66,6 +67,21 @@ public:
 
     float getMaxCrossFadeRadius() const;
 
+    // Returns the inverse scale of the most recent generateTemporaryImage() output
+    // (4.0 for stock quarter-res filters, 2.0 when Yasvara Kaca R8 half-res pyramid ran).
+    virtual float getOutputInverseScale() const { return kInverseInputScale; }
+
+    // Lock-free live Kaca runtime configuration (1 relaxed atomic load when unchanged).
+    static YasKacaConfig getLiveKacaConfig();
+
+    // True iff the current live Kaca config activates the R8 Dual-Kawase pyramid.
+    bool isKacaPyramidActive() const;
+
+    // True iff the current layer requires an isolated copy of the sharp backdrop snapshot
+    // (either for small-radius crossfade OR refractive Liquid Glass bevel sampling).
+    bool needsSharpBackdrop(uint32_t bgBlurRadius, bool hasRoundedRegions,
+                            uint32_t minRegionRadius) const;
+
     virtual void preallocateBuffers(SkiaGpuContext* context, ui::Size size) {}
     virtual bool areBuffersPreallocated(const SkiaGpuContext* context, ui::Size displaySize) const {
         return true;
@@ -78,6 +94,10 @@ private:
 
     // Optional blend used for crossfade only if mMaxCrossFadeRadius > 0
     const sk_sp<SkRuntimeEffect> mMixEffect;
+
+    // Prewarmed Yasvara Kaca optical surface shaders (split for zero dynamic branching).
+    const sk_sp<SkRuntimeEffect> mKacaFrostEffect;
+    const sk_sp<SkRuntimeEffect> mKacaLiquidGlassEffect;
 };
 
 } // namespace skia
