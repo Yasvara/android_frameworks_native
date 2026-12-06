@@ -27,6 +27,7 @@
 #include <binder/Binder.h>
 #include <com_android_input_flags.h>
 #include <ftl/enum.h>
+#include <ftl/small_vector.h>
 #include <log/log_event_list.h>
 #if defined(__ANDROID__)
 #include <gui/SurfaceComposerClient.h>
@@ -4162,6 +4163,7 @@ int InputDispatcher::handleReceiveCallback(int events, sp<IBinder> connectionTok
         nsecs_t currentTime = now();
         bool gotOne = false;
         status_t status = OK;
+        ftl::SmallVector<InputPublisher::Finished, 8> finishedBatch;
         for (;;) {
             Result<InputPublisher::ConsumerResponse> result =
                     connection->inputPublisher.receiveConsumerResponse();
@@ -4173,8 +4175,13 @@ int InputDispatcher::handleReceiveCallback(int events, sp<IBinder> connectionTok
             if (std::holds_alternative<InputPublisher::Finished>(*result)) {
                 const InputPublisher::Finished& finish =
                         std::get<InputPublisher::Finished>(*result);
-                finishDispatchCycleLocked(currentTime, connection, finish.seq, finish.handled,
-                                          finish.consumeTime);
+                LOG_IF(INFO, DEBUG_DISPATCH_CYCLE)
+                        << "channel '" << connection->getInputChannelName()
+                        << "' ~ finishDispatchCycle - seq=" << finish.seq
+                        << ", handled=" << toString(finish.handled);
+                if (connection->status == Connection::Status::NORMAL) {
+                    finishedBatch.push_back(finish);
+                }
             } else if (std::holds_alternative<InputPublisher::Timeline>(*result)) {
                 if (shouldReportMetricsForConnection(*connection)) {
                     const InputPublisher::Timeline& timeline =
@@ -4187,7 +4194,19 @@ int InputDispatcher::handleReceiveCallback(int events, sp<IBinder> connectionTok
             gotOne = true;
         }
         if (gotOne) {
-            runCommandsLockedInterruptable();
+            if (!mCommandQueue.empty()) {
+                runCommandsLockedInterruptable();
+            }
+            for (const InputPublisher::Finished& finish : finishedBatch) {
+                if (connection->status != Connection::Status::NORMAL) {
+                    break;
+                }
+                doDispatchCycleFinishedCommand(currentTime, connection, finish.seq, finish.handled,
+                                               finish.consumeTime);
+            }
+            if (!mCommandQueue.empty()) {
+                runCommandsLockedInterruptable();
+            }
             if (status == WOULD_BLOCK) {
                 return 1;
             }
@@ -6711,11 +6730,15 @@ void InputDispatcher::doDispatchCycleFinishedCommand(nsecs_t finishTime,
                                                      nsecs_t consumeTime) {
     // Handle post-event policy actions.
     std::unique_ptr<const KeyEntry> fallbackKeyEntry;
+    bool lockMayHaveBeenReleased = false;
+    auto entryIt = connection->waitQueue.end();
 
     { // Start critical section
-        auto dispatchEntryIt =
-                std::find_if(connection->waitQueue.begin(), connection->waitQueue.end(),
-                             [seq](auto& e) { return e->seq == seq; });
+        auto dispatchEntryIt = (!connection->waitQueue.empty() &&
+                                connection->waitQueue.front()->seq == seq)
+                ? connection->waitQueue.begin()
+                : std::find_if(connection->waitQueue.begin(), connection->waitQueue.end(),
+                               [seq](auto& e) { return e->seq == seq; });
         if (dispatchEntryIt == connection->waitQueue.end()) {
             return;
         }
@@ -6733,20 +6756,27 @@ void InputDispatcher::doDispatchCycleFinishedCommand(nsecs_t finishTime,
         }
 
         if (dispatchEntry.eventEntry->type == EventEntry::Type::KEY) {
+            lockMayHaveBeenReleased = true;
             fallbackKeyEntry =
                     afterKeyEventLockedInterruptable(connection, &dispatchEntry, handled);
+        } else {
+            entryIt = dispatchEntryIt;
         }
     } // End critical section: The -LockedInterruptable methods may have released the lock.
 
     // Dequeue the event and start the next cycle.
-    // Because the lock might have been released, it is possible that the
-    // contents of the wait queue to have been drained, so we need to double-check
-    // a few things.
-    auto entryIt = std::find_if(connection->waitQueue.begin(), connection->waitQueue.end(),
-                                [seq](auto& e) { return e->seq == seq; });
+    // Only re-scan waitQueue if the lock might have been released (KEY events).
+    if (lockMayHaveBeenReleased) {
+        entryIt = std::find_if(connection->waitQueue.begin(), connection->waitQueue.end(),
+                               [seq](auto& e) { return e->seq == seq; });
+    }
     if (entryIt != connection->waitQueue.end()) {
         std::unique_ptr<DispatchEntry> dispatchEntry = std::move(*entryIt);
-        connection->waitQueue.erase(entryIt);
+        if (entryIt == connection->waitQueue.begin()) {
+            connection->waitQueue.pop_front();
+        } else {
+            connection->waitQueue.erase(entryIt);
+        }
 
         const sp<IBinder>& connectionToken = connection->getToken();
         mAnrTracker.erase(dispatchEntry->timeoutTime, connectionToken);
@@ -6775,8 +6805,10 @@ void InputDispatcher::doDispatchCycleFinishedCommand(nsecs_t finishTime,
         releaseDispatchEntry(std::move(dispatchEntry));
     }
 
-    // Start the next dispatch cycle for this connection.
-    startDispatchCycleLocked(now(), connection);
+    // Start the next dispatch cycle for this connection if outbound work is queued.
+    if (connection->status == Connection::Status::NORMAL && !connection->outboundQueue.empty()) {
+        startDispatchCycleLocked(now(), connection);
+    }
 }
 
 void InputDispatcher::sendFocusChangedCommandLocked(const sp<IBinder>& oldToken,

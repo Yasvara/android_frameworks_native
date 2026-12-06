@@ -1,0 +1,831 @@
+/*
+ * SPDX-FileCopyrightText: The Yasvara Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#define ATRACE_TAG ATRACE_TAG_GRAPHICS
+
+#include "VkKawaseBlur.h"
+
+#include <common/trace.h>
+#include <include/gpu/ganesh/GrBackendSurface.h>
+#include <include/gpu/ganesh/GrDirectContext.h>
+#include <include/gpu/ganesh/SkImageGanesh.h>
+#include <include/gpu/ganesh/SkSurfaceGanesh.h>
+#include <include/gpu/ganesh/vk/GrVkBackendSurface.h>
+#include <include/gpu/ganesh/vk/GrVkDirectContext.h>
+#include <include/gpu/ganesh/vk/GrVkTypes.h>
+#include <log/log.h>
+#include <sys/system_properties.h>
+
+#include <algorithm>
+#include <atomic>
+
+#include "../SkiaVkRenderEngine.h"
+#include "../VulkanInterface.h"
+#include "VkKawaseBlurSpv.h"
+
+namespace android {
+namespace renderengine {
+namespace skia {
+
+namespace {
+constexpr const char* kPropVkBlur = "persist.yasvara.re.vk_blur";
+std::atomic<uint32_t> gPropSerial{0xffffffffu};
+std::atomic<bool> gVkBlurEnabled{true};
+
+inline bool readVkBlurEnabledProp() {
+    const uint32_t cur = __system_property_area_serial();
+    if (cur == gPropSerial.load(std::memory_order_relaxed)) {
+        return gVkBlurEnabled.load(std::memory_order_relaxed);
+    }
+    char buf[PROP_VALUE_MAX] = {};
+    bool enabled = true;
+    if (__system_property_get(kPropVkBlur, buf) > 0) {
+        enabled = (buf[0] != '0' && buf[0] != 'f' && buf[0] != 'F');
+    }
+    gVkBlurEnabled.store(enabled, std::memory_order_relaxed);
+    gPropSerial.store(cur, std::memory_order_relaxed);
+    return enabled;
+}
+
+// Self-contained teardown payload attached to Skia's command buffer finishedProc; does not
+// reference `VkKawaseBlur*`, so it stays safe even across teardown ordering.
+struct DeferredImageView {
+    VkDevice device;
+    PFN_vkDestroyImageView destroyFn;
+    VkImageView view;
+};
+
+void destroyDeferredImageView(void* ctx) {
+    auto* d = static_cast<DeferredImageView*>(ctx);
+    if (d) {
+        if (d->device != VK_NULL_HANDLE && d->destroyFn && d->view != VK_NULL_HANDLE) {
+            d->destroyFn(d->device, d->view, nullptr);
+        }
+        delete d;
+    }
+}
+} // namespace
+
+bool VkKawaseBlur::isEnabled() {
+    return readVkBlurEnabledProp();
+}
+
+VkKawaseBlur::~VkKawaseBlur() {
+    teardown();
+}
+
+void VkKawaseBlur::teardown() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    teardownLocked();
+}
+
+void VkKawaseBlur::invalidateSlotCache() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (!mInitialized || !mVkInterface || !mVkInterface->isInitialized()) {
+        return;
+    }
+    if (mFn.deviceWaitIdle) {
+        mFn.deviceWaitIdle(mDevice);
+    }
+    clearSlotCacheLocked();
+}
+
+void VkKawaseBlur::clearSlotCacheLocked() {
+    if (mDevice == VK_NULL_HANDLE) return;
+    for (uint32_t i = 0; i < kMaxCachedSlots; ++i) {
+        if (mSlotCache[i].framebuffer != VK_NULL_HANDLE && mFn.destroyFramebuffer) {
+            mFn.destroyFramebuffer(mDevice, mSlotCache[i].framebuffer, nullptr);
+            mSlotCache[i].framebuffer = VK_NULL_HANDLE;
+        }
+        if (mSlotCache[i].view != VK_NULL_HANDLE && mFn.destroyImageView) {
+            mFn.destroyImageView(mDevice, mSlotCache[i].view, nullptr);
+            mSlotCache[i].view = VK_NULL_HANDLE;
+        }
+        mSlotCache[i].image = VK_NULL_HANDLE;
+        mSlotCache[i].width = 0;
+        mSlotCache[i].height = 0;
+    }
+    mSlotEvictCursor = 0;
+}
+
+void VkKawaseBlur::teardownLocked() {
+    if (mDevice == VK_NULL_HANDLE) return;
+    const bool deviceAlive = (mVkInterface && mVkInterface->isInitialized() &&
+                              mVkInterface->device() == mDevice);
+    if (deviceAlive) {
+        if (mFn.deviceWaitIdle) {
+            mFn.deviceWaitIdle(mDevice);
+        }
+        clearSlotCacheLocked();
+        for (uint32_t i = 0; i < kNumShaders; ++i) {
+            if (mPipelinesSrc[i] != VK_NULL_HANDLE && mFn.destroyPipeline) {
+                mFn.destroyPipeline(mDevice, mPipelinesSrc[i], nullptr);
+                mPipelinesSrc[i] = VK_NULL_HANDLE;
+            }
+            if (mPipelinesOver[i] != VK_NULL_HANDLE && mFn.destroyPipeline) {
+                mFn.destroyPipeline(mDevice, mPipelinesOver[i], nullptr);
+                mPipelinesOver[i] = VK_NULL_HANDLE;
+            }
+        }
+        if (mPipelineCache != VK_NULL_HANDLE && mFn.destroyPipelineCache) {
+            mFn.destroyPipelineCache(mDevice, mPipelineCache, nullptr);
+            mPipelineCache = VK_NULL_HANDLE;
+        }
+        if (mRenderPassLoad != VK_NULL_HANDLE && mFn.destroyRenderPass) {
+            mFn.destroyRenderPass(mDevice, mRenderPassLoad, nullptr);
+            mRenderPassLoad = VK_NULL_HANDLE;
+        }
+        if (mRenderPassDiscard != VK_NULL_HANDLE && mFn.destroyRenderPass) {
+            mFn.destroyRenderPass(mDevice, mRenderPassDiscard, nullptr);
+            mRenderPassDiscard = VK_NULL_HANDLE;
+        }
+        if (mPipelineLayout != VK_NULL_HANDLE && mFn.destroyPipelineLayout) {
+            mFn.destroyPipelineLayout(mDevice, mPipelineLayout, nullptr);
+            mPipelineLayout = VK_NULL_HANDLE;
+        }
+        if (mDescPool != VK_NULL_HANDLE && mFn.destroyDescriptorPool) {
+            mFn.destroyDescriptorPool(mDevice, mDescPool, nullptr);
+            mDescPool = VK_NULL_HANDLE;
+        }
+        if (mDescSetLayout != VK_NULL_HANDLE && mFn.destroyDescriptorSetLayout) {
+            mFn.destroyDescriptorSetLayout(mDevice, mDescSetLayout, nullptr);
+            mDescSetLayout = VK_NULL_HANDLE;
+        }
+        if (mSampler != VK_NULL_HANDLE && mFn.destroySampler) {
+            mFn.destroySampler(mDevice, mSampler, nullptr);
+            mSampler = VK_NULL_HANDLE;
+        }
+    }
+    for (uint32_t i = 0; i < kInputSetRingSize; ++i) {
+        mInputDescSets[i] = VK_NULL_HANDLE;
+    }
+    for (uint32_t i = 0; i < kMaxCachedSlots; ++i) {
+        mSlotCache[i] = {};
+    }
+    mDevice = VK_NULL_HANDLE;
+    mVkInterface = nullptr;
+    mInitialized = false;
+}
+
+bool VkKawaseBlur::ensureInitializedLocked(VulkanInterface* vi) {
+    if (mInitialized) {
+        return mVkInterface == vi && vi->isInitialized() && vi->device() == mDevice;
+    }
+    if (mInitFailed || !vi || !vi->isInitialized() || !vi->getProc()) {
+        return false;
+    }
+
+    mVkInterface = vi;
+    mDevice = vi->device();
+    mQueueFamilyIndex = vi->queueFamilyIndex();
+    const auto& getProc = vi->getProc();
+
+#define LOAD_VK(field, name)                                                                  \
+    do {                                                                                      \
+        mFn.field = reinterpret_cast<decltype(mFn.field)>(getProc(#name, VK_NULL_HANDLE,      \
+                                                                  mDevice));                  \
+        if (!mFn.field) {                                                                     \
+            ALOGW("VkKawaseBlur: missing Vulkan proc %s", #name);                             \
+            mInitFailed = true;                                                               \
+            teardownLocked();                                                                 \
+            return false;                                                                     \
+        }                                                                                     \
+    } while (0)
+
+    LOAD_VK(deviceWaitIdle, vkDeviceWaitIdle);
+    LOAD_VK(createSampler, vkCreateSampler);
+    LOAD_VK(destroySampler, vkDestroySampler);
+    LOAD_VK(createDescriptorSetLayout, vkCreateDescriptorSetLayout);
+    LOAD_VK(destroyDescriptorSetLayout, vkDestroyDescriptorSetLayout);
+    LOAD_VK(createDescriptorPool, vkCreateDescriptorPool);
+    LOAD_VK(destroyDescriptorPool, vkDestroyDescriptorPool);
+    LOAD_VK(allocateDescriptorSets, vkAllocateDescriptorSets);
+    LOAD_VK(updateDescriptorSets, vkUpdateDescriptorSets);
+    LOAD_VK(createPipelineLayout, vkCreatePipelineLayout);
+    LOAD_VK(destroyPipelineLayout, vkDestroyPipelineLayout);
+    LOAD_VK(createRenderPass, vkCreateRenderPass);
+    LOAD_VK(destroyRenderPass, vkDestroyRenderPass);
+    LOAD_VK(createShaderModule, vkCreateShaderModule);
+    LOAD_VK(destroyShaderModule, vkDestroyShaderModule);
+    LOAD_VK(createPipelineCache, vkCreatePipelineCache);
+    LOAD_VK(destroyPipelineCache, vkDestroyPipelineCache);
+    LOAD_VK(createGraphicsPipelines, vkCreateGraphicsPipelines);
+    LOAD_VK(destroyPipeline, vkDestroyPipeline);
+    LOAD_VK(createImageView, vkCreateImageView);
+    LOAD_VK(destroyImageView, vkDestroyImageView);
+    LOAD_VK(createFramebuffer, vkCreateFramebuffer);
+    LOAD_VK(destroyFramebuffer, vkDestroyFramebuffer);
+    LOAD_VK(cmdPipelineBarrier, vkCmdPipelineBarrier);
+    LOAD_VK(cmdBeginRenderPass, vkCmdBeginRenderPass);
+    LOAD_VK(cmdEndRenderPass, vkCmdEndRenderPass);
+    LOAD_VK(cmdBindPipeline, vkCmdBindPipeline);
+    LOAD_VK(cmdSetViewport, vkCmdSetViewport);
+    LOAD_VK(cmdSetScissor, vkCmdSetScissor);
+    LOAD_VK(cmdBindDescriptorSets, vkCmdBindDescriptorSets);
+    LOAD_VK(cmdPushConstants, vkCmdPushConstants);
+    LOAD_VK(cmdDraw, vkCmdDraw);
+#undef LOAD_VK
+
+    auto fail = [this](const char* step, VkResult res) {
+        ALOGW("VkKawaseBlur init failed at %s (VkResult=%d) — falling back to Skia", step, res);
+        mInitFailed = true;
+        teardownLocked();
+        return false;
+    };
+
+    // 1. Hardware bilinear clamp-to-edge sampler
+    VkSamplerCreateInfo samplerCi = {};
+    samplerCi.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerCi.magFilter = VK_FILTER_LINEAR;
+    samplerCi.minFilter = VK_FILTER_LINEAR;
+    samplerCi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    samplerCi.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCi.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCi.maxLod = 0.0f;
+    VkResult res = mFn.createSampler(mDevice, &samplerCi, nullptr, &mSampler);
+    if (res != VK_SUCCESS) return fail("createSampler", res);
+
+    // 2. Descriptor set layout: set 0 binding 0 = combined image sampler
+    VkDescriptorSetLayoutBinding binding = {};
+    binding.binding = 0;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    VkDescriptorSetLayoutCreateInfo dslCi = {};
+    dslCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslCi.bindingCount = 1;
+    dslCi.pBindings = &binding;
+    res = mFn.createDescriptorSetLayout(mDevice, &dslCi, nullptr, &mDescSetLayout);
+    if (res != VK_SUCCESS) return fail("createDescriptorSetLayout", res);
+
+    // 3. Descriptor pool + preallocated sets for all cached slots + input ring (0 allocs/frame)
+    constexpr uint32_t kTotalSets = kMaxCachedSlots + kInputSetRingSize;
+    VkDescriptorPoolSize poolSize = {};
+    poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    poolSize.descriptorCount = kTotalSets;
+
+    VkDescriptorPoolCreateInfo poolCi = {};
+    poolCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolCi.maxSets = kTotalSets;
+    poolCi.poolSizeCount = 1;
+    poolCi.pPoolSizes = &poolSize;
+    res = mFn.createDescriptorPool(mDevice, &poolCi, nullptr, &mDescPool);
+    if (res != VK_SUCCESS) return fail("createDescriptorPool", res);
+
+    VkDescriptorSetLayout layouts[kTotalSets];
+    VkDescriptorSet sets[kTotalSets] = {};
+    for (uint32_t i = 0; i < kTotalSets; ++i) layouts[i] = mDescSetLayout;
+
+    VkDescriptorSetAllocateInfo dsAi = {};
+    dsAi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsAi.descriptorPool = mDescPool;
+    dsAi.descriptorSetCount = kTotalSets;
+    dsAi.pSetLayouts = layouts;
+    res = mFn.allocateDescriptorSets(mDevice, &dsAi, sets);
+    if (res != VK_SUCCESS) return fail("allocateDescriptorSets", res);
+
+    for (uint32_t i = 0; i < kMaxCachedSlots; ++i) {
+        mSlotCache[i].descSet = sets[i];
+    }
+    for (uint32_t i = 0; i < kInputSetRingSize; ++i) {
+        mInputDescSets[i] = sets[kMaxCachedSlots + i];
+    }
+
+    // 4. Pipeline layout with 64-byte fragment push constants
+    VkPushConstantRange pcRange = {};
+    pcRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    pcRange.offset = 0;
+    pcRange.size = sizeof(PushConstants);
+
+    VkPipelineLayoutCreateInfo plCi = {};
+    plCi.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plCi.setLayoutCount = 1;
+    plCi.pSetLayouts = &mDescSetLayout;
+    plCi.pushConstantRangeCount = 1;
+    plCi.pPushConstantRanges = &pcRange;
+    res = mFn.createPipelineLayout(mDevice, &plCi, nullptr, &mPipelineLayout);
+    if (res != VK_SUCCESS) return fail("createPipelineLayout", res);
+
+    // 5. Two compatible RGBA8 render passes (full-framebuffer barriers, dependencyFlags=0)
+    auto makeRenderPass = [&](bool loadExisting, VkRenderPass* outRp) -> VkResult {
+        VkAttachmentDescription att = {};
+        att.format = VK_FORMAT_R8G8B8A8_UNORM;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = loadExisting ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = loadExisting ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                         : VK_IMAGE_LAYOUT_UNDEFINED;
+        att.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        VkAttachmentReference colorRef = {};
+        colorRef.attachment = 0;
+        colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+        VkSubpassDescription subpass = {};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &colorRef;
+
+        VkSubpassDependency deps[2] = {};
+        deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        deps[0].dstSubpass = 0;
+        deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                (loadExisting ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT : 0u);
+        deps[0].dependencyFlags = 0;
+
+        deps[1].srcSubpass = 0;
+        deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        deps[1].dependencyFlags = 0;
+
+        VkRenderPassCreateInfo rpCi = {};
+        rpCi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpCi.attachmentCount = 1;
+        rpCi.pAttachments = &att;
+        rpCi.subpassCount = 1;
+        rpCi.pSubpasses = &subpass;
+        rpCi.dependencyCount = 2;
+        rpCi.pDependencies = deps;
+        return mFn.createRenderPass(mDevice, &rpCi, nullptr, outRp);
+    };
+
+    res = makeRenderPass(false, &mRenderPassDiscard);
+    if (res != VK_SUCCESS) return fail("createRenderPass(discard)", res);
+    res = makeRenderPass(true, &mRenderPassLoad);
+    if (res != VK_SUCCESS) return fail("createRenderPass(load)", res);
+
+    // 6. Compile SPIR-V shader modules and create 6 persistent pipelines (4 kSrc + 2 kSrcOver)
+    VkPipelineCacheCreateInfo cacheCi = {};
+    cacheCi.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    mFn.createPipelineCache(mDevice, &cacheCi, nullptr, &mPipelineCache);
+
+    auto makeShader = [&](const uint32_t* code, size_t byteSize) -> VkShaderModule {
+        VkShaderModuleCreateInfo smCi = {};
+        smCi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smCi.codeSize = byteSize;
+        smCi.pCode = code;
+        VkShaderModule mod = VK_NULL_HANDLE;
+        if (mFn.createShaderModule(mDevice, &smCi, nullptr, &mod) != VK_SUCCESS) {
+            return VK_NULL_HANDLE;
+        }
+        return mod;
+    };
+
+    VkShaderModule vertMod = makeShader(vk_blur_spv::kSpvFullscreenTriVert,
+                                        sizeof(vk_blur_spv::kSpvFullscreenTriVert));
+    VkShaderModule fragMods[kNumShaders] = {
+            makeShader(vk_blur_spv::kSpvKawaseQuarterDownFrag,
+                       sizeof(vk_blur_spv::kSpvKawaseQuarterDownFrag)),
+            makeShader(vk_blur_spv::kSpvKawaseHalfDownFrag,
+                       sizeof(vk_blur_spv::kSpvKawaseHalfDownFrag)),
+            makeShader(vk_blur_spv::kSpvKawaseStockUpFrag,
+                       sizeof(vk_blur_spv::kSpvKawaseStockUpFrag)),
+            makeShader(vk_blur_spv::kSpvKawaseKacaUpFrag,
+                       sizeof(vk_blur_spv::kSpvKawaseKacaUpFrag)),
+    };
+    auto destroyMods = [&]() {
+        if (vertMod != VK_NULL_HANDLE) mFn.destroyShaderModule(mDevice, vertMod, nullptr);
+        for (uint32_t i = 0; i < kNumShaders; ++i) {
+            if (fragMods[i] != VK_NULL_HANDLE) {
+                mFn.destroyShaderModule(mDevice, fragMods[i], nullptr);
+            }
+        }
+    };
+    if (vertMod == VK_NULL_HANDLE || !fragMods[0] || !fragMods[1] || !fragMods[2] || !fragMods[3]) {
+        destroyMods();
+        return fail("createShaderModule", VK_ERROR_INITIALIZATION_FAILED);
+    }
+
+    auto makePipeline = [&](VkShaderModule fragMod, bool blendOver, VkPipeline* outPipe) -> VkResult {
+        VkPipelineShaderStageCreateInfo stages[2] = {};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vertMod;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fragMod;
+        stages[1].pName = "main";
+
+        VkPipelineVertexInputStateCreateInfo viCi = {};
+        viCi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+
+        VkPipelineInputAssemblyStateCreateInfo iaCi = {};
+        iaCi.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        iaCi.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+        VkPipelineViewportStateCreateInfo vpCi = {};
+        vpCi.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vpCi.viewportCount = 1;
+        vpCi.scissorCount = 1;
+
+        VkPipelineRasterizationStateCreateInfo rsCi = {};
+        rsCi.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rsCi.polygonMode = VK_POLYGON_MODE_FILL;
+        rsCi.cullMode = VK_CULL_MODE_NONE;
+        rsCi.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rsCi.lineWidth = 1.0f;
+
+        VkPipelineMultisampleStateCreateInfo msCi = {};
+        msCi.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        msCi.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+        VkPipelineColorBlendAttachmentState cbAtt = {};
+        cbAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                               VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        if (blendOver) {
+            cbAtt.blendEnable = VK_TRUE;
+            cbAtt.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            cbAtt.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cbAtt.colorBlendOp = VK_BLEND_OP_ADD;
+            cbAtt.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            cbAtt.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cbAtt.alphaBlendOp = VK_BLEND_OP_ADD;
+        }
+
+        VkPipelineColorBlendStateCreateInfo cbCi = {};
+        cbCi.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbCi.attachmentCount = 1;
+        cbCi.pAttachments = &cbAtt;
+
+        VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dynCi = {};
+        dynCi.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dynCi.dynamicStateCount = 2;
+        dynCi.pDynamicStates = dynStates;
+
+        VkGraphicsPipelineCreateInfo gpCi = {};
+        gpCi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpCi.stageCount = 2;
+        gpCi.pStages = stages;
+        gpCi.pVertexInputState = &viCi;
+        gpCi.pInputAssemblyState = &iaCi;
+        gpCi.pViewportState = &vpCi;
+        gpCi.pRasterizationState = &rsCi;
+        gpCi.pMultisampleState = &msCi;
+        gpCi.pColorBlendState = &cbCi;
+        gpCi.pDynamicState = &dynCi;
+        gpCi.layout = mPipelineLayout;
+        gpCi.renderPass = blendOver ? mRenderPassLoad : mRenderPassDiscard;
+        gpCi.subpass = 0;
+
+        return mFn.createGraphicsPipelines(mDevice, mPipelineCache, 1, &gpCi, nullptr, outPipe);
+    };
+
+    for (uint32_t i = 0; i < kNumShaders; ++i) {
+        res = makePipeline(fragMods[i], false, &mPipelinesSrc[i]);
+        if (res != VK_SUCCESS) {
+            destroyMods();
+            return fail("createGraphicsPipelines(kSrc)", res);
+        }
+    }
+    for (uint32_t i : {uint32_t(YAS_VK_BLUR_SHADER_STOCK_UP), uint32_t(YAS_VK_BLUR_SHADER_KACA_UP)}) {
+        res = makePipeline(fragMods[i], true, &mPipelinesOver[i]);
+        if (res != VK_SUCCESS) {
+            destroyMods();
+            return fail("createGraphicsPipelines(kSrcOver)", res);
+        }
+    }
+    destroyMods();
+
+    mInitialized = true;
+    ALOGI("VkKawaseBlur Stage 2 re-vk initialized (inline single-submit, 6 pipelines)");
+    return true;
+}
+
+VkPipeline VkKawaseBlur::pipelineFor(uint8_t shader, uint8_t blendSrcOver) const {
+    if (shader >= kNumShaders) return VK_NULL_HANDLE;
+    return blendSrcOver ? mPipelinesOver[shader] : mPipelinesSrc[shader];
+}
+
+VkKawaseBlur::CachedSlot* VkKawaseBlur::getOrCreateSlotLocked(VkImage image, uint32_t width,
+                                                              uint32_t height) {
+    CachedSlot* freeSlot = nullptr;
+    for (uint32_t i = 0; i < kMaxCachedSlots; ++i) {
+        if (mSlotCache[i].image == image && mSlotCache[i].width == width &&
+            mSlotCache[i].height == height && mSlotCache[i].view != VK_NULL_HANDLE &&
+            mSlotCache[i].framebuffer != VK_NULL_HANDLE) {
+            return &mSlotCache[i];
+        }
+        if (mSlotCache[i].image == VK_NULL_HANDLE && !freeSlot) {
+            freeSlot = &mSlotCache[i];
+        }
+    }
+
+    CachedSlot* slot = freeSlot;
+    if (!slot) {
+        if (mFn.deviceWaitIdle) {
+            mFn.deviceWaitIdle(mDevice);
+        }
+        slot = &mSlotCache[mSlotEvictCursor % kMaxCachedSlots];
+        mSlotEvictCursor++;
+        if (slot->framebuffer != VK_NULL_HANDLE) {
+            mFn.destroyFramebuffer(mDevice, slot->framebuffer, nullptr);
+            slot->framebuffer = VK_NULL_HANDLE;
+        }
+        if (slot->view != VK_NULL_HANDLE) {
+            mFn.destroyImageView(mDevice, slot->view, nullptr);
+            slot->view = VK_NULL_HANDLE;
+        }
+        slot->image = VK_NULL_HANDLE;
+    }
+
+    VkImageViewCreateInfo ivCi = {};
+    ivCi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivCi.image = image;
+    ivCi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivCi.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ivCi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ivCi.subresourceRange.baseMipLevel = 0;
+    ivCi.subresourceRange.levelCount = 1;
+    ivCi.subresourceRange.baseArrayLayer = 0;
+    ivCi.subresourceRange.layerCount = 1;
+    if (mFn.createImageView(mDevice, &ivCi, nullptr, &slot->view) != VK_SUCCESS) {
+        slot->view = VK_NULL_HANDLE;
+        return nullptr;
+    }
+
+    VkFramebufferCreateInfo fbCi = {};
+    fbCi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbCi.renderPass = mRenderPassDiscard;
+    fbCi.attachmentCount = 1;
+    fbCi.pAttachments = &slot->view;
+    fbCi.width = width;
+    fbCi.height = height;
+    fbCi.layers = 1;
+    if (mFn.createFramebuffer(mDevice, &fbCi, nullptr, &slot->framebuffer) != VK_SUCCESS) {
+        mFn.destroyImageView(mDevice, slot->view, nullptr);
+        slot->view = VK_NULL_HANDLE;
+        slot->framebuffer = VK_NULL_HANDLE;
+        return nullptr;
+    }
+
+    VkDescriptorImageInfo imgInfo = {};
+    imgInfo.sampler = mSampler;
+    imgInfo.imageView = slot->view;
+    imgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkWriteDescriptorSet write = {};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = slot->descSet;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &imgInfo;
+    mFn.updateDescriptorSets(mDevice, 1, &write, 0, nullptr);
+
+    slot->image = image;
+    slot->width = width;
+    slot->height = height;
+    return slot;
+}
+
+sk_sp<SkImage> VkKawaseBlur::execute(SkiaGpuContext* context, const sk_sp<SkImage>& input,
+                                     const sk_sp<SkSurface>* surfaces, uint32_t surfaceCount,
+                                     const YasVkBlurPlan& plan) {
+    if (!isEnabled() || !context || context->supportsProtectedContent() || !input || !surfaces ||
+        plan.valid == 0 || plan.pass_count == 0 || plan.pass_count > YAS_VK_BLUR_MAX_PASSES ||
+        static_cast<uint32_t>(plan.max_slot) >= surfaceCount ||
+        surfaceCount > YAS_VK_BLUR_MAX_SLOTS) {
+        return nullptr;
+    }
+
+    auto grCtx = context->grDirectContext();
+    if (!grCtx || grCtx->backend() != GrBackendApi::kVulkan) {
+        return nullptr;
+    }
+
+    VulkanInterface* vi = SkiaVkRenderEngine::getUnprotectedVulkanInterface();
+    if (!vi || !vi->isInitialized()) {
+        return nullptr;
+    }
+
+    const SkColorType inCt = input->colorType();
+    if (inCt != kRGBA_8888_SkColorType && inCt != kRGB_888x_SkColorType) {
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (!ensureInitializedLocked(vi)) {
+        return nullptr;
+    }
+
+    SFTRACE_NAME("YasvaraVkKawaseBlur");
+
+    // 1. Flush Skia's backdrop draw into Skia's active primary command buffer (NO vkQueueSubmit!)
+    GrBackendTexture inBeTex;
+    GrSurfaceOrigin inOrigin = kTopLeft_GrSurfaceOrigin;
+    if (!SkImages::GetBackendTextureFromImage(input.get(), &inBeTex,
+                                              /*flushPendingGrContextIO=*/true, &inOrigin) ||
+        !inBeTex.isValid() || inOrigin != kTopLeft_GrSurfaceOrigin) {
+        return nullptr;
+    }
+
+    GrVkImageInfo inVkInfo = {};
+    if (!GrBackendTextures::GetVkImageInfo(inBeTex, &inVkInfo) ||
+        inVkInfo.fImage == VK_NULL_HANDLE || inVkInfo.fFormat != VK_FORMAT_R8G8B8A8_UNORM ||
+        inVkInfo.fSampleCount > 1 || inVkInfo.fYcbcrConversionInfo.isValid() ||
+        inVkInfo.fImageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+        (inVkInfo.fCurrentQueueFamily != VK_QUEUE_FAMILY_IGNORED &&
+         inVkInfo.fCurrentQueueFamily != mQueueFamilyIndex)) {
+        return nullptr;
+    }
+
+    GrBackendTexture slotBeTex[YAS_VK_BLUR_MAX_SLOTS];
+    GrVkImageInfo slotVkInfo[YAS_VK_BLUR_MAX_SLOTS] = {};
+    CachedSlot* slotEntries[YAS_VK_BLUR_MAX_SLOTS] = {};
+    const uint32_t neededSlots = static_cast<uint32_t>(plan.max_slot) + 1;
+
+    for (uint32_t s = 0; s < neededSlots; ++s) {
+        if (!surfaces[s]) return nullptr;
+        slotBeTex[s] = SkSurfaces::GetBackendTexture(
+                surfaces[s].get(), SkSurfaces::BackendHandleAccess::kFlushRead);
+        if (!slotBeTex[s].isValid() ||
+            !GrBackendTextures::GetVkImageInfo(slotBeTex[s], &slotVkInfo[s]) ||
+            slotVkInfo[s].fImage == VK_NULL_HANDLE ||
+            slotVkInfo[s].fFormat != VK_FORMAT_R8G8B8A8_UNORM ||
+            slotVkInfo[s].fSampleCount > 1 || slotVkInfo[s].fYcbcrConversionInfo.isValid()) {
+            return nullptr;
+        }
+        const uint32_t sw = static_cast<uint32_t>(std::max(1, slotBeTex[s].width()));
+        const uint32_t sh = static_cast<uint32_t>(std::max(1, slotBeTex[s].height()));
+        slotEntries[s] = getOrCreateSlotLocked(slotVkInfo[s].fImage, sw, sh);
+        if (!slotEntries[s]) return nullptr;
+    }
+
+    // 2. Acquire Skia's active primary VkCommandBuffer directly (zero extra vkQueueSubmit!)
+    VkCommandBuffer cmd = GrDirectContexts::BeginVulkanExternalRecording(grCtx.get());
+    if (cmd == VK_NULL_HANDLE) {
+        return nullptr;
+    }
+
+    // 3. Create transient VkImageView for input and bind into rotating preallocated descriptor set
+    VkImageView inputView = VK_NULL_HANDLE;
+    VkImageViewCreateInfo inIvCi = {};
+    inIvCi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    inIvCi.image = inVkInfo.fImage;
+    inIvCi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    inIvCi.format = VK_FORMAT_R8G8B8A8_UNORM;
+    inIvCi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    inIvCi.subresourceRange.baseMipLevel = 0;
+    inIvCi.subresourceRange.levelCount = 1;
+    inIvCi.subresourceRange.baseArrayLayer = 0;
+    inIvCi.subresourceRange.layerCount = 1;
+    if (mFn.createImageView(mDevice, &inIvCi, nullptr, &inputView) != VK_SUCCESS) {
+        GrDirectContexts::EndVulkanExternalRecording(grCtx.get());
+        return nullptr;
+    }
+
+    VkDescriptorSet inputDescSet = mInputDescSets[mInputSetCursor % kInputSetRingSize];
+    mInputSetCursor++;
+
+    VkDescriptorImageInfo inImgInfo = {};
+    inImgInfo.sampler = mSampler;
+    inImgInfo.imageView = inputView;
+    inImgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkWriteDescriptorSet inWrite = {};
+    inWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    inWrite.dstSet = inputDescSet;
+    inWrite.dstBinding = 0;
+    inWrite.descriptorCount = 1;
+    inWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    inWrite.pImageInfo = &inImgInfo;
+    mFn.updateDescriptorSets(mDevice, 1, &inWrite, 0, nullptr);
+
+    // 4. Barrier input -> SHADER_READ_ONLY_OPTIMAL inline inside Skia's primary command buffer
+    VkImageMemoryBarrier inBarrier = {};
+    inBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    inBarrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    inBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    inBarrier.oldLayout = inVkInfo.fImageLayout;
+    inBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    inBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    inBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    inBarrier.image = inVkInfo.fImage;
+    inBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    inBarrier.subresourceRange.baseMipLevel = 0;
+    inBarrier.subresourceRange.levelCount = 1;
+    inBarrier.subresourceRange.baseArrayLayer = 0;
+    inBarrier.subresourceRange.layerCount = 1;
+    mFn.cmdPipelineBarrier(cmd,
+                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                           &inBarrier);
+
+    const uint32_t inW = static_cast<uint32_t>(std::max(1, inBeTex.width()));
+    const uint32_t inH = static_cast<uint32_t>(std::max(1, inBeTex.height()));
+
+    bool ok = true;
+    for (uint32_t p = 0; p < plan.pass_count; ++p) {
+        const YasVkBlurPass& pass = plan.passes[p];
+        if (pass.dst_slot >= neededSlots) {
+            ok = false;
+            break;
+        }
+        VkPipeline pipe = pipelineFor(pass.shader, pass.blend_src_over);
+        if (pipe == VK_NULL_HANDLE) {
+            ok = false;
+            break;
+        }
+
+        CachedSlot* dst = slotEntries[pass.dst_slot];
+        VkDescriptorSet srcSet = VK_NULL_HANDLE;
+        uint32_t srcW = 1;
+        uint32_t srcH = 1;
+        if (pass.src_slot == YAS_VK_BLUR_SRC_INPUT) {
+            srcSet = inputDescSet;
+            srcW = inW;
+            srcH = inH;
+        } else if (pass.src_slot < neededSlots) {
+            srcSet = slotEntries[pass.src_slot]->descSet;
+            srcW = slotEntries[pass.src_slot]->width;
+            srcH = slotEntries[pass.src_slot]->height;
+        } else {
+            ok = false;
+            break;
+        }
+
+        const uint32_t dstW = std::clamp(pass.dst_w, 1u, dst->width);
+        const uint32_t dstH = std::clamp(pass.dst_h, 1u, dst->height);
+
+        VkRenderPassBeginInfo rpBi = {};
+        rpBi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rpBi.renderPass = pass.blend_src_over ? mRenderPassLoad : mRenderPassDiscard;
+        rpBi.framebuffer = dst->framebuffer;
+        rpBi.renderArea.offset = {0, 0};
+        rpBi.renderArea.extent = {dstW, dstH};
+        mFn.cmdBeginRenderPass(cmd, &rpBi, VK_SUBPASS_CONTENTS_INLINE);
+
+        mFn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+
+        VkViewport vp = {0.0f, 0.0f, static_cast<float>(dstW), static_cast<float>(dstH), 0.0f,
+                         1.0f};
+        mFn.cmdSetViewport(cmd, 0, 1, &vp);
+
+        VkRect2D scissor = {{0, 0}, {dstW, dstH}};
+        mFn.cmdSetScissor(cmd, 0, 1, &scissor);
+
+        mFn.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mPipelineLayout, 0, 1,
+                                  &srcSet, 0, nullptr);
+
+        PushConstants pc = {
+                pass.uv_scale_x,
+                pass.uv_scale_y,
+                pass.uv_bias_x,
+                pass.uv_bias_y,
+                pass.clamp_min_x,
+                pass.clamp_min_y,
+                pass.clamp_max_x,
+                pass.clamp_max_y,
+                pass.step_scale_x,
+                pass.step_scale_y,
+                1.0f / static_cast<float>(srcW),
+                1.0f / static_cast<float>(srcH),
+                pass.cross_fade,
+                pass.weighted_cross_fade,
+                0.0f,
+                0.0f,
+        };
+        mFn.cmdPushConstants(cmd, mPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc),
+                             &pc);
+
+        mFn.cmdDraw(cmd, 3, 1, 0, 0);
+        mFn.cmdEndRenderPass(cmd);
+    }
+
+    // 5. Return control to Skia and attach inputView destruction to Skia's frame completion fence
+    auto* deferred = new DeferredImageView{mDevice, mFn.destroyImageView, inputView};
+    GrDirectContexts::EndVulkanExternalRecording(grCtx.get(), destroyDeferredImageView, deferred);
+
+    // 6. Synchronize Skia's CPU-side tracked VkImageLayout for input + all touched blur surfaces
+    GrBackendTextures::SetVkImageLayout(&inBeTex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!ok) {
+        return nullptr;
+    }
+    for (uint32_t s = 0; s < neededSlots; ++s) {
+        GrBackendTextures::SetVkImageLayout(&slotBeTex[s],
+                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+
+    return surfaces[0]->makeTemporaryImage();
+}
+
+} // namespace skia
+} // namespace renderengine
+} // namespace android

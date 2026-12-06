@@ -39,11 +39,15 @@
 #include <common/ThreadStateCrashLogger.h>
 #include <common/trace.h>
 #include <include/gpu/GpuTypes.h>
+#include <include/gpu/ganesh/GrDirectContext.h>
 #include <include/gpu/ganesh/SkSurfaceGanesh.h>
 #include <log/log.h>
 
+#include <cstring>
+
 #include "RuntimeEffectManager.h"
 #include "renderengine/RenderEngine.h"
+#include "yasvara_compositor_ffi.h"
 
 namespace android {
 namespace renderengine {
@@ -172,8 +176,26 @@ const SkString kEffectSource_KacaDualFilter_UpSampleEffect(R"(
     }
 )");
 
+namespace {
+// SPEC-0059 Stage 0: Ganesh Vulkan natively supports preallocated AHardwareBuffer render targets
+// (same path already used for protected contexts), eliminating per-frame Budgeted::kNo
+// vkAllocateMemory + kernel unmap_page_range churn. Only legacy GaneshGL stays non-preallocated.
+bool supportsPreallocatedBlurBuffers(const SkiaGpuContext* context) {
+    if (!FlagManager::getInstance().window_blur_kawase2_preallocate_buffers()) {
+        return false;
+    }
+    if (context->supportsProtectedContent() ||
+        context->getBackend_onlyUseForCriticalWorkarounds() ==
+                RenderEngine::SkiaBackend::Graphite) {
+        return true;
+    }
+    auto gr = const_cast<SkiaGpuContext*>(context)->grDirectContext();
+    return gr != nullptr && gr->backend() == GrBackendApi::kVulkan;
+}
+} // namespace
+
 KawaseBlurDualFilterV2::KawaseBlurDualFilterV2(RuntimeEffectManager& effectManager)
-      : BlurFilter(effectManager) {
+      : BlurFilter(effectManager), mVkBlur(std::make_unique<VkKawaseBlur>()) {
     mQuarterResDownSampleBlurEffect =
             effectManager.mKnownEffects[kKawaseBlurDualFilterV2_QuarterResDownSampleBlurEffect];
     mHalfResDownSampleBlurEffect =
@@ -181,6 +203,111 @@ KawaseBlurDualFilterV2::KawaseBlurDualFilterV2(RuntimeEffectManager& effectManag
     mUpSampleBlurEffect = effectManager.mKnownEffects[kKawaseBlurDualFilterV2_UpSampleBlurEffect];
     mKacaDownEffect = effectManager.mKnownEffects[kKacaDualFilter_DownSampleEffect];
     mKacaUpEffect = effectManager.mKnownEffects[kKacaDualFilter_UpSampleEffect];
+
+    auto resolveUniform = [](const sk_sp<SkRuntimeEffect>& fx, std::string_view name,
+                             size_t& outOff) -> bool {
+        const auto* u = fx ? fx->findUniform(name) : nullptr;
+        if (!u) return false;
+        outOff = u->offset;
+        return true;
+    };
+
+    if (mUpSampleBlurEffect && mUpSampleBlurEffect->uniformSize() <= 32 &&
+        mUpSampleBlurEffect->children().size() == 1) {
+        mUpSampleLayout.uniformBytes = mUpSampleBlurEffect->uniformSize();
+        mUpSampleLayout.valid =
+                resolveUniform(mUpSampleBlurEffect, "in_blurOffset",
+                               mUpSampleLayout.blurOffsetOff) &&
+                resolveUniform(mUpSampleBlurEffect, "in_crossFade",
+                               mUpSampleLayout.crossFadeOff) &&
+                resolveUniform(mUpSampleBlurEffect, "in_weightedCrossFade",
+                               mUpSampleLayout.weightedCrossFadeOff);
+    }
+    if (mKacaDownEffect && mKacaDownEffect->uniformSize() <= 32 &&
+        mKacaDownEffect->children().size() == 1) {
+        mKacaDownLayout.uniformBytes = mKacaDownEffect->uniformSize();
+        mKacaDownLayout.valid =
+                resolveUniform(mKacaDownEffect, "in_offset", mKacaDownLayout.offsetOff) &&
+                resolveUniform(mKacaDownEffect, "in_clampMax", mKacaDownLayout.clampMaxOff);
+    }
+    if (mKacaUpEffect && mKacaUpEffect->uniformSize() <= 48 &&
+        mKacaUpEffect->children().size() == 1) {
+        mKacaUpLayout.uniformBytes = mKacaUpEffect->uniformSize();
+        mKacaUpLayout.valid =
+                resolveUniform(mKacaUpEffect, "in_offset", mKacaUpLayout.offsetOff) &&
+                resolveUniform(mKacaUpEffect, "in_clampMax", mKacaUpLayout.clampMaxOff) &&
+                resolveUniform(mKacaUpEffect, "in_crossFade", mKacaUpLayout.crossFadeOff) &&
+                resolveUniform(mKacaUpEffect, "in_weightedCrossFade",
+                               mKacaUpLayout.weightedCrossFadeOff);
+    }
+}
+
+KawaseBlurDualFilterV2::~KawaseBlurDualFilterV2() {
+    if (mVkBlur) {
+        mVkBlur->teardown();
+    }
+}
+
+void KawaseBlurDualFilterV2::markPrimaryOutputCached() const {
+    std::lock_guard<std::mutex> lock(mRenderingMutex);
+    mPrimaryOutputPinned = true;
+    mPinnedOutputWasKaca = mLastOutputWasKaca;
+}
+
+std::shared_ptr<AutoBackendTexture::LocalRef> KawaseBlurDualFilterV2::allocAuxTextureLocked(
+        SkiaGpuContext* context, int32_t w, int32_t h, const char* name) const {
+    sp<GraphicBuffer> buffer =
+            sp<GraphicBuffer>::make(w, h, PIXEL_FORMAT_RGBA_8888, 1, kUnprotectedUsageFlags, name);
+    if (buffer->initCheck() != OK) {
+        return nullptr;
+    }
+    std::unique_ptr<SkiaBackendTexture> backendTexture =
+            context->makeBackendTexture(buffer->toAHardwareBuffer(), true);
+    if (!backendTexture) {
+        return nullptr;
+    }
+    return std::make_shared<AutoBackendTexture::LocalRef>(std::move(backendTexture),
+                                                          mTextureCleanupMgr);
+}
+
+bool KawaseBlurDualFilterV2::preservePrimaryOutputForSecondaryPass(
+        SkiaGpuContext* context, const DisplaySettings& /*display*/) const {
+    if (!context || context->supportsProtectedContent() ||
+        !supportsPreallocatedBlurBuffers(context)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mRenderingMutex);
+    if (!mPrimaryOutputPinned) {
+        // Slot 0 is already detached from the pinned primary backdrop image.
+        return true;
+    }
+
+    if (mPinnedOutputWasKaca) {
+        if (!mKacaUnprotectedTextures[0]) return false;
+        if (!mKacaUnprotectedAuxTexture) {
+            const int32_t side = std::max(mKacaUnprotectedDisplaySize.width,
+                                          mKacaUnprotectedDisplaySize.height);
+            const int32_t dim = std::max(1, (side + 1) >> 1);
+            mKacaUnprotectedAuxTexture =
+                    allocAuxTextureLocked(context, dim, dim, "YasvaraKacaDualFilterAux");
+            if (!mKacaUnprotectedAuxTexture) return false;
+        }
+        std::swap(mKacaUnprotectedTextures[0], mKacaUnprotectedAuxTexture);
+    } else {
+        if (!mUnprotectedTextures[0]) return false;
+        if (!mUnprotectedAuxTexture) {
+            const int32_t side =
+                    std::max(mUnprotectedDisplaySize.width, mUnprotectedDisplaySize.height);
+            const int32_t dim = std::max(1, static_cast<int32_t>(static_cast<float>(side) /
+                                                                 kScales[0]));
+            mUnprotectedAuxTexture =
+                    allocAuxTextureLocked(context, dim, dim, "KawaseBlurDualFilterV2Aux");
+            if (!mUnprotectedAuxTexture) return false;
+        }
+        std::swap(mUnprotectedTextures[0], mUnprotectedAuxTexture);
+    }
+    mPrimaryOutputPinned = false;
+    return true;
 }
 
 void KawaseBlurDualFilterV2::kacaPassInto(const sk_sp<SkSurface>& drawSurface, sk_sp<SkShader> input,
@@ -190,16 +317,31 @@ void KawaseBlurDualFilterV2::kacaPassInto(const sk_sp<SkSurface>& drawSurface, s
     if (!localMatrix.isIdentity()) {
         input = input->makeWithLocalMatrix(localMatrix);
     }
-    SkRuntimeShaderBuilder builder(isUpsample ? mKacaUpEffect : mKacaDownEffect);
-    builder.child("child") = std::move(input);
-    builder.uniform("in_offset") = offset;
-    builder.uniform("in_clampMax") = SkV2{clampMaxX, clampMaxY};
-    if (isUpsample) {
-        builder.uniform("in_crossFade") = alpha;
-        builder.uniform("in_weightedCrossFade") = alpha * (1.0f / 12.0f);
-    }
     SkPaint paint;
-    paint.setShader(builder.makeShader(nullptr));
+    const auto& fx = isUpsample ? mKacaUpEffect : mKacaDownEffect;
+    const auto& layout = isUpsample ? mKacaUpLayout : mKacaDownLayout;
+    if (layout.valid) {
+        alignas(16) uint8_t uBuf[48] = {};
+        std::memcpy(uBuf + layout.offsetOff, &offset, sizeof(offset));
+        const SkV2 clampMax{clampMaxX, clampMaxY};
+        std::memcpy(uBuf + layout.clampMaxOff, &clampMax, sizeof(clampMax));
+        if (isUpsample) {
+            const float weighted = alpha * (1.0f / 12.0f);
+            std::memcpy(uBuf + layout.crossFadeOff, &alpha, sizeof(alpha));
+            std::memcpy(uBuf + layout.weightedCrossFadeOff, &weighted, sizeof(weighted));
+        }
+        paint.setShader(fx->makeShader(SkData::MakeWithCopy(uBuf, layout.uniformBytes), &input, 1));
+    } else {
+        SkRuntimeShaderBuilder builder(fx);
+        builder.child("child") = std::move(input);
+        builder.uniform("in_offset") = offset;
+        builder.uniform("in_clampMax") = SkV2{clampMaxX, clampMaxY};
+        if (isUpsample) {
+            builder.uniform("in_crossFade") = alpha;
+            builder.uniform("in_weightedCrossFade") = alpha * (1.0f / 12.0f);
+        }
+        paint.setShader(builder.makeShader(nullptr));
+    }
     paint.setBlendMode(alpha == 1.0f ? SkBlendMode::kSrc : SkBlendMode::kSrcOver);
     drawSurface->getCanvas()->drawPaint(paint);
 }
@@ -217,6 +359,15 @@ void KawaseBlurDualFilterV2::ensureKacaPreallocatedLocked(SkiaGpuContext* contex
     const uint64_t usageFlags = isProtected ? kProtectedUsageFlags : kUnprotectedUsageFlags;
     const int32_t side = std::max(size.width, size.height);
     displaySizeRef = ui::Size(side, side);
+    if (!isProtected) {
+        if (mVkBlur) {
+            mVkBlur->invalidateSlotCache();
+        }
+        mKacaUnprotectedAuxTexture.reset();
+        if (mPinnedOutputWasKaca) {
+            mPrimaryOutputPinned = false;
+        }
+    }
     int32_t dim = side;
     for (int i = 0; i < kMaxSurfaces; i++) {
         dim = std::max(1, (dim + 1) >> 1);
@@ -245,6 +396,7 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateKacaTemporaryImage(
     YasKacaPyramidPlan plan{};
     yasvara_kaca_plan_pyramid(srcW, srcH, blurRadius, &cfg, &plan);
     mLastOutputInvScale = plan.output_inv_scale; // 2.0f (half-res L=1)
+    mLastOutputWasKaca = true;
 
     const bool skipLow = plan.octave_blend_weight >= 0.995f && plan.level_high > plan.level_low;
     const bool skipHigh = plan.octave_blend_weight <= 0.005f || plan.level_high <= plan.level_low;
@@ -252,11 +404,7 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateKacaTemporaryImage(
     const uint32_t maxNeededLevel = skipHigh ? plan.level_low : plan.level_high; // in [1..4]
 
     const bool isProtected = context->supportsProtectedContent();
-    const bool usesPreallocated =
-            FlagManager::getInstance().window_blur_kawase2_preallocate_buffers() &&
-            (isProtected ||
-             context->getBackend_onlyUseForCriticalWorkarounds() ==
-                     RenderEngine::SkiaBackend::Graphite);
+    const bool usesPreallocated = supportsPreallocatedBlurBuffers(context);
 
     // Downsample surfaces[0..3] map to L=1 (0.5x), L=2 (0.25x), L=3 (0.125x), L=4 (0.0625x).
     sk_sp<SkSurface> downSurfs[kMaxSurfaces];
@@ -279,6 +427,32 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateKacaTemporaryImage(
         }
     }
 
+    // Stage 2 re-vk fast path: Rust-planned direct Vulkan 1.3 fullscreen-triangle Dual-Kawase
+    if (usesPreallocated && !isProtected && mVkBlur && VkKawaseBlur::isEnabled()) {
+        YasVkBlurKacaQuery vkq = {};
+        vkq.src_w = srcW;
+        vkq.src_h = srcH;
+        vkq.blur_rect_left = blurRect.fLeft;
+        vkq.blur_rect_top = blurRect.fTop;
+        vkq.level_low = plan.level_low;
+        vkq.level_high = plan.level_high;
+        vkq.offset_low = plan.offset_low;
+        vkq.offset_high = plan.offset_high;
+        vkq.octave_blend_weight = plan.octave_blend_weight;
+        for (int i = 0; i < kMaxSurfaces; ++i) {
+            vkq.level_width[i] = plan.level_width[i];
+            vkq.level_height[i] = plan.level_height[i];
+            vkq.level_clamp_max_x[i] = plan.level_clamp_max_x[i];
+            vkq.level_clamp_max_y[i] = plan.level_clamp_max_y[i];
+        }
+        YasVkBlurPlan vkPlan = {};
+        yasvara_vk_blur_plan_kaca(&vkq, &vkPlan);
+        if (sk_sp<SkImage> vkOut = mVkBlur->execute(context, input, downSurfs, maxNeededLevel,
+                                                    vkPlan)) {
+            return vkOut;
+        }
+    }
+
     const SkSamplingOptions linear(SkFilterMode::kLinear, SkMipmapMode::kNone);
 
     // 1. Shared zero-drift downsample chain: input -> L1 -> ... -> maxNeededLevel.
@@ -290,10 +464,11 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateKacaTemporaryImage(
     {
         // Translate input coordinates so (0, 0) maps to (blurRect.fLeft, blurRect.fTop).
         SkMatrix srcMatrix = SkMatrix::Translate(-blurRect.fLeft, -blurRect.fTop);
-        auto srcShader = input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, linear);
+        auto srcShader =
+                input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, linear, &srcMatrix);
         const float srcClampX = static_cast<float>(srcW) - 0.5f;
         const float srcClampY = static_cast<float>(srcH) - 0.5f;
-        kacaPassInto(downSurfs[0], std::move(srcShader), srcMatrix, downOffset, srcClampX,
+        kacaPassInto(downSurfs[0], std::move(srcShader), SkMatrix::I(), downOffset, srcClampX,
                      srcClampY, 1.0f, /*isUpsample=*/false);
     }
     for (uint32_t i = 1; i < maxNeededLevel; ++i) {
@@ -341,10 +516,15 @@ void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, const
                                       const sk_sp<SkRuntimeEffect>& blurEffect) const {
     const float scale = static_cast<float>(destWidth) / static_cast<float>(srcRect.width());
     SkMatrix blurMatrix = SkMatrix::Scale(scale, scale);
-    blurInto(drawSurface,
-             readImage->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
-                                   SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone)),
-             srcRect, blurMatrix, inputEdgesNeedClamp, radius, alpha, blurEffect);
+    const SkSamplingOptions linear(SkFilterMode::kLinear, SkMipmapMode::kNone);
+    if (!inputEdgesNeedClamp) {
+        blurInto(drawSurface,
+                 readImage->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, linear, &blurMatrix),
+                 srcRect, SkMatrix::I(), /*inputEdgesNeedClamp=*/false, radius, alpha, blurEffect);
+    } else {
+        blurInto(drawSurface, readImage->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, linear),
+                 srcRect, blurMatrix, /*inputEdgesNeedClamp=*/true, radius, alpha, blurEffect);
+    }
 }
 
 void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp<SkShader> input,
@@ -369,25 +549,35 @@ void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp
             insetRect.fTop = centerY;
             insetRect.fBottom = centerY;
         }
-        input = SkShaders::CoordClamp(input, insetRect);
+        input = SkShaders::CoordClamp(std::move(input), insetRect);
     }
-    input = input->makeWithLocalMatrix(srcRectToInputMatrix);
+    if (!srcRectToInputMatrix.isIdentity()) {
+        input = input->makeWithLocalMatrix(srcRectToInputMatrix);
+    }
 
     SkPaint paint;
     if (blurEffect == mUpSampleBlurEffect) {
         if (radius == 0) {
             paint.setShader(std::move(input));
             paint.setAlphaf(alpha);
+        } else if (mUpSampleLayout.valid) {
+            alignas(16) uint8_t uBuf[32] = {};
+            const float weighted = alpha * 0.125f;
+            std::memcpy(uBuf + mUpSampleLayout.blurOffsetOff, &radius, sizeof(radius));
+            std::memcpy(uBuf + mUpSampleLayout.crossFadeOff, &alpha, sizeof(alpha));
+            std::memcpy(uBuf + mUpSampleLayout.weightedCrossFadeOff, &weighted, sizeof(weighted));
+            paint.setShader(blurEffect->makeShader(
+                    SkData::MakeWithCopy(uBuf, mUpSampleLayout.uniformBytes), &input, 1));
         } else {
             SkRuntimeShaderBuilder blurBuilder(blurEffect);
             blurBuilder.child("child") = std::move(input);
-            if (blurEffect == mUpSampleBlurEffect) {
-                blurBuilder.uniform("in_crossFade") = alpha;
-                blurBuilder.uniform("in_weightedCrossFade") = alpha * 0.125f;
-                blurBuilder.uniform("in_blurOffset") = radius;
-            }
+            blurBuilder.uniform("in_crossFade") = alpha;
+            blurBuilder.uniform("in_weightedCrossFade") = alpha * 0.125f;
+            blurBuilder.uniform("in_blurOffset") = radius;
             paint.setShader(blurBuilder.makeShader(nullptr));
         }
+    } else if (blurEffect->uniformSize() == 0 && blurEffect->children().size() == 1) {
+        paint.setShader(blurEffect->makeShader(/*uniforms=*/nullptr, &input, 1));
     } else {
         SkRuntimeShaderBuilder blurBuilder(blurEffect);
         blurBuilder.child("child") = std::move(input);
@@ -408,6 +598,7 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(SkiaGpuContext* co
         return generateKacaTemporaryImage(context, display, blurRadius, input, blurRect, kacaCfg);
     }
     mLastOutputInvScale = kInverseInputScale;
+    mLastOutputWasKaca = false;
 
     // Apply a conversion factor of (1 / sqrt(3)) to match Skia's built-in blur as used by
     // RenderEffect. See the comment in SkBlurMask.cpp for reasoning behind this.
@@ -443,40 +634,61 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(SkiaGpuContext* co
     };
 
     const bool isProtected = context->supportsProtectedContent();
-    bool usesPreallocatedTextures =
-            FlagManager::getInstance().window_blur_kawase2_preallocate_buffers() &&
-            (isProtected ||
-             context->getBackend_onlyUseForCriticalWorkarounds() ==
-                     RenderEngine::SkiaBackend::Graphite);
     auto& preallocatedTexturesRef = isProtected ? mProtectedTextures : mUnprotectedTextures;
+    const bool usesPreallocatedTextures =
+            supportsPreallocatedBlurBuffers(context) && preallocatedTexturesRef[0] != nullptr;
 
     // Render into surfaces downscaled by 1x, 2x, 4x and 8x from the initial downscale.
     sk_sp<SkSurface> surfaces[kMaxSurfaces];
     SkImageInfo imageInfos[kMaxSurfaces];
     if (!usesPreallocatedTextures) {
-        for (int i = 0; i < kMaxSurfaces; i++) {
-            surfaces[i] = filterPasses >= i ? makeSurface(kScales[i]) : nullptr;
-            imageInfos[i] = surfaces[i] != nullptr ? surfaces[i]->imageInfo() : SkImageInfo();
+        for (int i = 0; i <= filterPasses; i++) {
+            surfaces[i] = makeSurface(kScales[i]);
+            imageInfos[i] = surfaces[i]->imageInfo();
         }
     } else {
-        for (int i = 0; i < kMaxSurfaces; i++) {
+        for (int i = 0; i <= filterPasses; i++) {
             surfaces[i] = preallocatedTexturesRef[i]->getOrCreateSurface(display.outputDataspace);
             imageInfos[i] = makeImageInfo(kScales[i]);
         }
     }
 
+    // Stage 2 re-vk fast path: Rust-planned direct Vulkan 1.3 fullscreen-triangle Dual-Kawase
+    if (usesPreallocatedTextures && !isProtected && mVkBlur && VkKawaseBlur::isEnabled()) {
+        YasVkBlurStockQuery vkq = {};
+        vkq.blur_radius = blurRadius;
+        vkq.target_w = targetBlurRect.width();
+        vkq.target_h = targetBlurRect.height();
+        vkq.target_left = targetBlurRect.fLeft;
+        vkq.target_top = targetBlurRect.fTop;
+        vkq.blur_rect_left = blurRect.fLeft;
+        vkq.blur_rect_top = blurRect.fTop;
+        vkq.clamp_edges = 1;
+        YasVkBlurPlan vkPlan = {};
+        yasvara_vk_blur_plan_stock(&vkq, &vkPlan);
+        if (sk_sp<SkImage> vkOut = mVkBlur->execute(
+                    context, input, surfaces, static_cast<uint32_t>(filterPasses + 1), vkPlan)) {
+            return vkOut;
+        }
+    }
+
     // Kawase is an approximation of Gaussian, but behaves differently because it is made up of many
     // simpler blurs. A transformation is required to approximate the same effect as Gaussian.
-    float sumSquaredR = 0;
-    float sumSquaredStep = 0;
+    float sumSquaredR = 0.0f;
+    float sumSquaredStep = 0.0f;
+    float pow2i = 1.0f;
     for (int i = 0; i < filterPasses; i++) {
         const float alpha = std::min(1.0f, filterDepth - i);
-        sumSquaredR += powf(powf(2.0f, i - 1) * alpha * M_SQRT2, 2.0f);
-        sumSquaredStep += powf(powf(2.0f, i) * alpha, 2.0f);
+        const float rTerm = (0.5f * pow2i) * alpha * static_cast<float>(M_SQRT2);
+        const float sTerm = pow2i * alpha;
+        sumSquaredR += rTerm * rTerm;
+        sumSquaredStep += sTerm * sTerm;
+        pow2i *= 2.0f;
     }
     // Solve for R = sqrt(sum(r_i^2)).
-    float step = sqrt(max(0.0f, powf(radius * kInputScale, 2) - sumSquaredR) /
-                      (sumSquaredStep == 0 ? 1 : sumSquaredStep));
+    const float scaledR = radius * kInputScale;
+    float step = sqrtf(max(0.0f, scaledR * scaledR - sumSquaredR) /
+                       (sumSquaredStep == 0.0f ? 1.0f : sumSquaredStep));
 
     // Start by downscaling and doing the first blur pass
     {
@@ -485,13 +697,21 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(SkiaGpuContext* co
         // but instead we must do the inverse.
         SkMatrix blurMatrix = SkMatrix::Translate(-blurRect.fLeft, -blurRect.fTop);
         blurMatrix.postScale(kInputScale, kInputScale);
-        const auto sourceShader =
-                input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
-                                  SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone));
-        blurInto(surfaces[0], std::move(sourceShader), targetBlurRect, blurMatrix,
-                 usesPreallocatedTextures,
-                 0, // unused blur radius. The blur effect hardcodes the radius.
-                 1.0f, mQuarterResDownSampleBlurEffect);
+        const SkSamplingOptions linear(SkFilterMode::kLinear, SkMipmapMode::kNone);
+        if (!usesPreallocatedTextures) {
+            auto sourceShader =
+                    input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, linear, &blurMatrix);
+            blurInto(surfaces[0], std::move(sourceShader), targetBlurRect, SkMatrix::I(),
+                     /*inputEdgesNeedClamp=*/false,
+                     0, // unused blur radius. The blur effect hardcodes the radius.
+                     1.0f, mQuarterResDownSampleBlurEffect);
+        } else {
+            auto sourceShader = input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, linear);
+            blurInto(surfaces[0], std::move(sourceShader), targetBlurRect, blurMatrix,
+                     /*inputEdgesNeedClamp=*/true,
+                     0, // unused blur radius. The blur effect hardcodes the radius.
+                     1.0f, mQuarterResDownSampleBlurEffect);
+        }
     }
 
     // Next the remaining downscale blur passes.
@@ -515,10 +735,8 @@ bool KawaseBlurDualFilterV2::areBuffersPreallocated(const SkiaGpuContext* contex
                                                     ui::Size displaySize) const {
     const bool isProtected = context->supportsProtectedContent();
 
-    // Lie about buffers be preallocated if on the unprotected context in GaneshGL, so that callers
-    // don't need to be aware of this nuance of not being supported.
-    if (!isProtected &&
-        context->getBackend_onlyUseForCriticalWorkarounds() == RenderEngine::SkiaBackend::Ganesh) {
+    // Lie about buffers being preallocated only on unprotected GaneshGL (non-Vulkan).
+    if (!supportsPreallocatedBlurBuffers(context)) {
         return true;
     }
 
@@ -538,8 +756,7 @@ void KawaseBlurDualFilterV2::preallocateBuffers(SkiaGpuContext* context, ui::Siz
     std::lock_guard<std::mutex> lock(mRenderingMutex);
 
     const bool isProtected = context->supportsProtectedContent();
-    if (!isProtected &&
-        context->getBackend_onlyUseForCriticalWorkarounds() == RenderEngine::SkiaBackend::Ganesh) {
+    if (!supportsPreallocatedBlurBuffers(context)) {
         return;
     }
 
@@ -551,6 +768,15 @@ void KawaseBlurDualFilterV2::preallocateBuffers(SkiaGpuContext* context, ui::Siz
     // TODO(b/486256401): use transform to handle screen rotation better.
     const int32_t side = std::max(size.width, size.height);
     displaySizeRef = ui::Size(side, side);
+    if (!isProtected) {
+        if (mVkBlur) {
+            mVkBlur->invalidateSlotCache();
+        }
+        mUnprotectedAuxTexture.reset();
+        if (!mPinnedOutputWasKaca) {
+            mPrimaryOutputPinned = false;
+        }
+    }
     size_t totalBytes = 0;
     for (int i = 0; i < kMaxSurfaces; i++) {
         const int newW = std::max(1, static_cast<int>(static_cast<float>(side) / kScales[i]));

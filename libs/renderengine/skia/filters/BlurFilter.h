@@ -87,7 +87,58 @@ public:
         return true;
     }
 
+    // Marks the most recent generateTemporaryImage() output as pinned in SkiaRenderEngine's
+    // cross-frame primary backdrop blur cache.
+    virtual void markPrimaryOutputCached() const {}
+
+    // Swaps out the pinned primary output slot to an aux preallocated AHB before a secondary blur
+    // or BlurRegion pass overwrites slot 0 (zero GPU copy). Returns true if the cached backdrop
+    // image was preserved intact, false if the caller must invalidate its cached backdrop image.
+    virtual bool preservePrimaryOutputForSecondaryPass(SkiaGpuContext* /*context*/,
+                                                       const DisplaySettings& /*display*/) const {
+        return false;
+    }
+
 private:
+    struct MixLayout {
+        size_t uniformBytes = 0;
+        size_t mixFactorOff = 0;
+        int blurredIdx = -1;
+        int originalIdx = -1;
+        bool valid = false;
+    };
+
+    struct FrostLayout {
+        size_t uniformBytes = 0;
+        size_t mixFactorOff = 0;
+        size_t saturationOff = 0;
+        size_t lumaFloorOff = 0;
+        size_t lumaCeilOff = 0;
+        size_t labClampMixOff = 0;
+        size_t linearLightOff = 0;
+        size_t tintOff = 0;
+        size_t ditherLsbOff = 0;
+        size_t opticalStrengthOff = 0;
+        int blurredIdx = -1;
+        int originalIdx = -1;
+        bool valid = false;
+    };
+
+    struct GlassLayout {
+        size_t uniformBytes = 0;
+        size_t rectCenterHalfOff = 0;
+        size_t cornerRadiiOff = 0;
+        size_t sdfBevelOff = 0;
+        size_t lensParamsOff = 0;
+        size_t opticalParamsOff = 0;
+        size_t colorParamsOff = 0;
+        size_t tintOff = 0;
+        size_t opticalStrengthOff = 0;
+        int blurredIdx = -1;
+        int originalIdx = -1;
+        bool valid = false;
+    };
+
     // To avoid downscaling artifacts, we interpolate the blurred fbo with the full composited
     // image, up to this radius.
     const float mMaxCrossFadeRadius;
@@ -98,6 +149,10 @@ private:
     // Prewarmed Yasvara Kaca optical surface shaders (split for zero dynamic branching).
     const sk_sp<SkRuntimeEffect> mKacaFrostEffect;
     const sk_sp<SkRuntimeEffect> mKacaLiquidGlassEffect;
+
+    MixLayout mMixLayout;
+    FrostLayout mFrostLayout;
+    GlassLayout mGlassLayout;
 };
 
 } // namespace skia

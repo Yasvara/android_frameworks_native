@@ -77,8 +77,7 @@ public:
     bool isCurrentMode(const ftl::NonNull<DisplayModePtr>& modePtr) const EXCLUDES(mMutex) {
         std::lock_guard lock(mMutex);
         return mDisplayModePtr->getId() == modePtr->getId() &&
-                mDisplayModePtr->getVsyncRate().getPeriodNsecs() ==
-                mRateMap.find(idealPeriod())->second.slope;
+                mDisplayModePtr->getVsyncRate().getPeriodNsecs() == mActiveModel.slope;
     }
 
     void setRenderRate(Fps, bool applyImmediately, std::vector<FrameRateOverride>) final
@@ -176,6 +175,8 @@ private:
     nsecs_t mOldestVsync GUARDED_BY(mMutex);
     // Map between ideal vsync period and the calculated model
     std::unordered_map<nsecs_t, Model> mutable mRateMap GUARDED_BY(mMutex);
+    // SPEC-0059 Stage 1b: O(1) inline active model cache eliminating per-VSYNC hash lookups.
+    Model mActiveModel GUARDED_BY(mMutex){0, 0};
 
     size_t mLastTimestampIndex GUARDED_BY(mMutex) = 0;
     std::vector<nsecs_t> mTimestamps GUARDED_BY(mMutex);

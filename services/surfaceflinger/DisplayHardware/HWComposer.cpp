@@ -15,6 +15,7 @@
  */
 
 // TODO(b/129481165): remove the #pragma below and fix conversion issues
+#include <atomic>
 #include <chrono>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wconversion"
@@ -170,8 +171,22 @@ std::optional<PhysicalDisplayId> HWComposer::onVsync(hal::HWDisplayId hwcDisplay
         // is a bug in the HWC implementation, but filter the extra events
         // out here so they don't cause havoc downstream.
         if (timestamp == displayData.lastPresentTimestamp) {
-            ALOGW("Ignoring duplicate VSYNC event from HWC for display %s (t=%" PRId64 ")",
-                  to_string(*displayIdOpt).c_str(), timestamp);
+            // Rate-limit duplicate VSYNC warnings so noisy QTI HWC bursts don't burn
+            // __vfprintf / logd CPU in the 120 Hz scroll hot path (SPEC-0059 Stage 0).
+            static std::atomic<nsecs_t> sLastLogNs{0};
+            static std::atomic<uint64_t> sSuppressedCount{0};
+            const nsecs_t nowNs = systemTime(SYSTEM_TIME_MONOTONIC);
+            nsecs_t prevNs = sLastLogNs.load(std::memory_order_relaxed);
+            constexpr nsecs_t kLogIntervalNs = 60'000'000'000LL;
+            if (nowNs - prevNs >= kLogIntervalNs &&
+                sLastLogNs.compare_exchange_strong(prevNs, nowNs, std::memory_order_relaxed)) {
+                const uint64_t dropped = sSuppressedCount.exchange(0, std::memory_order_relaxed);
+                ALOGW("Ignoring duplicate VSYNC event from HWC for display %s (t=%" PRId64
+                      ", suppressed=%" PRIu64 ")",
+                      to_string(*displayIdOpt).c_str(), timestamp, dropped);
+            } else {
+                sSuppressedCount.fetch_add(1, std::memory_order_relaxed);
+            }
             return {};
         }
 

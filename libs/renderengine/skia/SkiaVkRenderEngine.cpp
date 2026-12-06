@@ -156,6 +156,10 @@ VulkanInterface& SkiaVkRenderEngine::getVulkanInterface(bool protectedContext) {
     return sVulkanInterface;
 }
 
+VulkanInterface* SkiaVkRenderEngine::getUnprotectedVulkanInterface() {
+    return sVulkanInterface.isInitialized() ? &sVulkanInterface : nullptr;
+}
+
 int SkiaVkRenderEngine::getContextPriority() {
     // EGL_CONTEXT_PRIORITY_REALTIME_NV
     constexpr int kRealtimePriority = 0x3357;

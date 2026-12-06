@@ -288,6 +288,7 @@ void LayerFE::prepareBufferStateClientComposition(
         }
     }
     layerSettings.source.buffer.maxLuminanceNits = maxLuminance;
+    layerSettings.source.buffer.frameNumber = mSnapshot->frameNumber;
     layerSettings.frameNumber = mSnapshot->frameNumber;
     layerSettings.bufferId = mSnapshot->externalTexture->getId();
     layerSettings.sequence = mSnapshot->sequence;

@@ -33,6 +33,7 @@
 #include <android-base/stringprintf.h>
 #include <common/trace.h>
 #include <cutils/properties.h>
+#include <sys/system_properties.h>
 #include <utils/Log.h>
 #include <utils/Timers.h>
 
@@ -90,11 +91,23 @@ LayerHistory::LayerVoteType getVoteType(FrameRateCompatibility compatibility,
     return voteType;
 }
 
+inline bool isYasLayerGateEnabled() {
+    thread_local uint32_t tlSerial = UINT32_MAX;
+    thread_local bool tlEnabled = true;
+    const uint32_t curSerial = __system_property_area_serial();
+    if (curSerial != tlSerial) {
+        tlEnabled = property_get_bool("debug.yasvara.layer_gate", true);
+        tlSerial = curSerial;
+    }
+    return tlEnabled;
+}
+
 } // namespace
 
 LayerHistory::LayerHistory()
       : mTraceEnabled(traceEnabled()), mUseFrameRatePriority(useFrameRatePriority()) {
     LayerInfo::setTraceEnabled(mTraceEnabled);
+    yasvara_layer_gate_init(&mYasLayerGate);
 }
 
 LayerHistory::~LayerHistory() = default;
@@ -110,6 +123,7 @@ void LayerHistory::registerLayer(Layer* layer, bool contentDetectionEnabled,
     // The layer can be placed on either map, it is assumed that partitionLayers() will be called
     // to correct them.
     mInactiveLayerInfos.try_emplace(layer->getSequence(), layer, std::move(info));
+    yasvara_layer_gate_mark_inactive_dirty(&mYasLayerGate);
 }
 
 void LayerHistory::setDisplaySize(ui::Size displaySize) {
@@ -159,6 +173,9 @@ void LayerHistory::setDefaultFrameRateCompatibility(int32_t id,
 
     const auto& info = layerPair->second;
     info->setDefaultLayerVote(getVoteType(frameRateCompatibility, contentDetectionEnabled));
+    if (found == LayerStatus::LayerInInactiveMap) {
+        yasvara_layer_gate_mark_inactive_dirty(&mYasLayerGate);
+    }
 }
 
 void LayerHistory::setLayerProperties(int32_t id, const LayerProps& properties) {
@@ -249,19 +266,25 @@ void LayerHistory::partitionLayers(nsecs_t now) {
     SFTRACE_CALL();
     const nsecs_t threshold = getActiveLayerThreshold(now);
 
-    // Iterate over inactive map, moving active layers to the active map.
-    for (auto it = mInactiveLayerInfos.begin(); it != mInactiveLayerInfos.end();) {
-        auto& info = it->second.second;
-        if (info->isLayerActive(threshold)) {
-            mActiveLayerInfos.try_emplace(it->first, it->second.first, std::move(info));
-            // No need to advance the iterator as that now points to the next element.
-            mInactiveLayerInfos.erase(it);
-        } else {
-            if (CC_UNLIKELY(mTraceEnabled)) {
-                trace(*info, LayerVoteType::NoVote, 0);
+    // SPEC-0059 Stage 1: Skip O(inactive) walk when no inactive layer was mutated.
+    if (!isYasLayerGateEnabled() ||
+        yasvara_layer_gate_should_scan_inactive(
+                &mYasLayerGate, static_cast<uint32_t>(mInactiveLayerInfos.size()),
+                mTraceEnabled ? 1u : 0u) != 0) {
+        // Iterate over inactive map, moving active layers to the active map.
+        for (auto it = mInactiveLayerInfos.begin(); it != mInactiveLayerInfos.end();) {
+            auto& info = it->second.second;
+            if (info->isLayerActive(threshold)) {
+                mActiveLayerInfos.try_emplace(it->first, it->second.first, std::move(info));
+                // No need to advance the iterator as that now points to the next element.
+                mInactiveLayerInfos.erase(it);
+            } else {
+                if (CC_UNLIKELY(mTraceEnabled)) {
+                    trace(*info, LayerVoteType::NoVote, 0);
+                }
+                info->onLayerInactive(now);
+                it++;
             }
-            info->onLayerInactive(now);
-            it++;
         }
     }
 
@@ -412,15 +435,17 @@ void LayerHistory::clear() {
     for (const auto& [key, value] : mActiveLayerInfos) {
         value.second->clearHistory(systemTime());
     }
+    yasvara_layer_gate_mark_inactive_dirty(&mYasLayerGate);
 }
 
 std::string LayerHistory::dump() const {
     std::lock_guard lock(mLock);
-    return base::StringPrintf("{size=%zu, active=%zu}\n\tdisplayArea=%" PRIu32
+    return base::StringPrintf("{size=%zu, active=%zu, yasLayerGate={skips=%" PRIu64
+                              ", scans=%" PRIu64 "}}\n\tdisplayArea=%" PRIu32
                               "\n\tGameFrameRateOverrides=\n\t\t%s",
                               mActiveLayerInfos.size() + mInactiveLayerInfos.size(),
-                              mActiveLayerInfos.size(), mDisplayArea,
-                              dumpGameFrameRateOverridesLocked().c_str());
+                              mActiveLayerInfos.size(), mYasLayerGate.skips, mYasLayerGate.scans,
+                              mDisplayArea, dumpGameFrameRateOverridesLocked().c_str());
 }
 
 std::string LayerHistory::dumpGameFrameRateOverridesLocked() const {

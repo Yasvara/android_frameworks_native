@@ -31,6 +31,10 @@ public:
 
     int getContextPriority() override;
 
+    // Non-owning read-only accessor for direct Vulkan 1.3 helpers (Stage 2 re-vk blur).
+    // Returns nullptr if the unprotected Vulkan device is not initialized.
+    static VulkanInterface* getUnprotectedVulkanInterface();
+
     class DestroySemaphoreInfo {
     public:
         DestroySemaphoreInfo() = delete;

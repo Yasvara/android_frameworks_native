@@ -177,6 +177,8 @@ cc_defaults {
         "android.hardware.graphics.composer@2.2-command-buffer",
         "android.hardware.graphics.composer@2.3-command-buffer",
         "android.hardware.graphics.composer@2.4-command-buffer",
+        "libyasvara_compositor_headers",
+        "libpantau_tap_headers",
     ],
     export_static_lib_headers: [
         "libcompositionengine",

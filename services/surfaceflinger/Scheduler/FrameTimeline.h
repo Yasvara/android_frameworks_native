@@ -259,6 +259,10 @@ public:
                    nsecs_t displayPresentJitter);
     // Sets the frame as none janky as there was no real display frame.
     void onCommitNotComposited(Fps refreshRate, Fps displayFrameRenderRate);
+    // SPEC-0047 M3: out-of-line cold tap emitter (never called when disarmed).
+    void emitPantauTap(nsecs_t signalTime, int32_t sfStartUs, int32_t sfEndUs, int32_t sfGpuUs,
+                       int32_t displayJankLegacy, Fps refreshRate, Fps renderRate,
+                       bool displayGpuComp);
     // All the timestamps are dumped relative to the baseTime
     template <typename Period>
     void dump(std::string& result, const std::string& indent, nsecs_t baseTime) const;

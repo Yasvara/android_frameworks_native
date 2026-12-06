@@ -117,6 +117,7 @@
 #include "Tracing/TransactionTracing.h"
 #include "TransactionCallbackInvoker.h"
 #include "Utils/OnceFuture.h"
+#include "yasvara_compositor_ffi.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1733,6 +1734,11 @@ private:
     frontend::LayerLifecycleManager mLayerLifecycleManager GUARDED_BY(kMainThreadContext);
     frontend::LayerHierarchyBuilder mLayerHierarchyBuilder GUARDED_BY(kMainThreadContext);
     frontend::LayerSnapshotBuilder mLayerSnapshotBuilder GUARDED_BY(kMainThreadContext);
+    // SPEC-0059 Stage 1b: Rust Yasvara-FastFlip topology-invariant commit detector.
+    YasFastFlipState mYasFastFlipState GUARDED_BY(kMainThreadContext) {};
+    std::atomic<uint64_t> mYasFastFlipFastFrames{0};
+    std::atomic<uint64_t> mYasFastFlipFullFrames{0};
+    std::atomic<uint32_t> mYasFastFlipStreak{0};
     frontend::caching::MergeableHierarchyManager mMergeableHierarchyManager
             GUARDED_BY(kMainThreadContext);
 

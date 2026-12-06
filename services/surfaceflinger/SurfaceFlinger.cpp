@@ -58,6 +58,8 @@
 #include <common/Panopticon.h>
 #include <common/WorkloadTracer.h>
 #include <common/trace.h>
+#include <pantau_tap.h>
+#include <sys/system_properties.h>
 #include <compositionengine/CompositionEngine.h>
 #include <compositionengine/CompositionRefreshArgs.h>
 #include <compositionengine/Display.h>
@@ -434,6 +436,124 @@ void invokeScreenCaptureError(const status_t status,
     captureListener->onScreenCaptureCompleted(captureResults);
 }
 
+// SPEC-0059 Stage 1b: cached lock-free live kill switch for Yasvara-FastFlip (`debug.yasvara.fastflip`).
+bool isYasFastFlipEnabled() {
+    thread_local uint32_t tlSerial = UINT32_MAX;
+    thread_local bool tlEnabled = true;
+    const uint32_t curSerial = __system_property_area_serial();
+    if (curSerial != tlSerial) {
+        tlEnabled = property_get_bool("debug.yasvara.fastflip", true);
+        tlSerial = curSerial;
+    }
+    return tlEnabled;
+}
+
+// SPEC-0047 M3/M5 (Pantau/Jejak): lazily allocated 64B-aligned in-process SPSC rings drained over
+// SurfaceFlinger's `PANTAU_SF_TAP_CODE` ("YPTA") Binder endpoint. Zero bytes & <2ns until armed.
+struct PantauSfTapRings {
+    static constexpr uint32_t kFrameCap = 512;
+    static constexpr uint32_t kBlurCap = 256;
+    static constexpr uint32_t kSceneCap = 512;
+    static constexpr size_t kFrameBytes =
+            PANTAU_RING_HEADER_SIZE + kFrameCap * sizeof(PantauFrameRec);
+    static constexpr size_t kBlurBytes =
+            PANTAU_RING_HEADER_SIZE + kBlurCap * sizeof(PantauBlurRec);
+    static constexpr size_t kSceneBytes =
+            PANTAU_RING_HEADER_SIZE + kSceneCap * sizeof(PantauLayerDeltaRec);
+
+    std::mutex mu;
+    uint8_t* frameRing = nullptr;
+    uint8_t* blurRing = nullptr;
+    uint8_t* sceneRing = nullptr;
+    std::atomic<nsecs_t> deadlineNs{0};
+
+    static uint8_t* allocAligned(size_t bytes) {
+        void* p = nullptr;
+        if (posix_memalign(&p, 64, bytes) != 0) return nullptr;
+        std::memset(p, 0, bytes);
+        return static_cast<uint8_t*>(p);
+    }
+
+    void ensureAllocatedLocked() {
+        if (!frameRing) frameRing = allocAligned(kFrameBytes);
+        if (!blurRing) blurRing = allocAligned(kBlurBytes);
+        if (!sceneRing) sceneRing = allocAligned(kSceneBytes);
+    }
+
+    void arm(uint32_t mask, uint32_t uidMode, uint32_t ttlSec) {
+        std::scoped_lock lock(mu);
+        ensureAllocatedLocked();
+        const uint32_t clampedTtl = (ttlSec == 0 || ttlSec > 3600) ? 30u : ttlSec;
+        deadlineNs.store(systemTime(SYSTEM_TIME_MONOTONIC) + s2ns(clampedTtl),
+                         std::memory_order_release);
+        if ((mask & PANTAU_SF_TAP_MASK_FRAME) && frameRing) {
+            pantau_tap_init_ring(frameRing, kFrameBytes, PANTAU_RING_FRAME, kFrameCap);
+            pantau_tap_frame_arm(frameRing, kFrameBytes, uidMode, nullptr, 0);
+        } else {
+            pantau_tap_frame_disarm();
+        }
+        if ((mask & PANTAU_SF_TAP_MASK_BLUR) && blurRing) {
+            pantau_tap_init_ring(blurRing, kBlurBytes, PANTAU_RING_BLUR, kBlurCap);
+            pantau_tap_blur_arm(blurRing, kBlurBytes, PANTAU_TAP_MODE_ALL, nullptr, 0);
+        } else {
+            pantau_tap_blur_disarm();
+        }
+        if ((mask & PANTAU_SF_TAP_MASK_SCENE) && sceneRing) {
+            pantau_tap_init_ring(sceneRing, kSceneBytes, PANTAU_RING_LAYER_DELTA, kSceneCap);
+            pantau_tap_scene_arm(sceneRing, kSceneBytes, PANTAU_TAP_MODE_ALL, nullptr, 0);
+        } else {
+            pantau_tap_scene_disarm();
+        }
+    }
+
+    void drainToParcel(Parcel* reply, bool disarmAfter) {
+        std::scoped_lock lock(mu);
+        if (disarmAfter) {
+            deadlineNs.store(0, std::memory_order_release);
+            pantau_tap_frame_disarm();
+            pantau_tap_blur_disarm();
+            pantau_tap_scene_disarm();
+        }
+        std::vector<uint8_t> fb(kFrameCap * sizeof(PantauFrameRec));
+        std::vector<uint8_t> bb(kBlurCap * sizeof(PantauBlurRec));
+        std::vector<uint8_t> sb(kSceneCap * sizeof(PantauLayerDeltaRec));
+        uint32_t df = 0, db = 0, ds = 0;
+        const size_t fn = frameRing
+                ? pantau_tap_drain_ring_bytes(frameRing, kFrameBytes, PANTAU_RING_FRAME,
+                                              fb.data(), fb.size(), &df)
+                : 0;
+        const size_t bn = blurRing
+                ? pantau_tap_drain_ring_bytes(blurRing, kBlurBytes, PANTAU_RING_BLUR,
+                                              bb.data(), bb.size(), &db)
+                : 0;
+        const size_t sn = sceneRing
+                ? pantau_tap_drain_ring_bytes(sceneRing, kSceneBytes, PANTAU_RING_LAYER_DELTA,
+                                              sb.data(), sb.size(), &ds)
+                : 0;
+        fb.resize(fn);
+        bb.resize(bn);
+        sb.resize(sn);
+        if (reply) {
+            reply->writeUint32(df + db + ds);
+            reply->writeByteVector(fb);
+            reply->writeByteVector(bb);
+            reply->writeByteVector(sb);
+        }
+    }
+
+    void checkDeadline() {
+        const nsecs_t dl = deadlineNs.load(std::memory_order_relaxed);
+        if (dl > 0 && systemTime(SYSTEM_TIME_MONOTONIC) >= dl) {
+            deadlineNs.store(0, std::memory_order_release);
+            pantau_tap_frame_disarm();
+            pantau_tap_blur_disarm();
+            pantau_tap_scene_disarm();
+        }
+    }
+};
+
+PantauSfTapRings gPantauSfTapRings;
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -582,6 +702,8 @@ SurfaceFlinger::SurfaceFlinger(Factory& factory) : SurfaceFlinger(factory, SkipI
 
     property_get("debug.sf.dim_in_gamma_in_enhanced_screenshots", value, 0);
     mDimInGammaSpaceForEnhancedScreenshots = atoi(value);
+
+    yasvara_fastflip_init(&mYasFastFlipState);
 
     mIgnoreHwcPhysicalDisplayOrientation =
             base::GetBoolProperty("debug.sf.ignore_hwc_physical_display_orientation"s, false);
@@ -2971,6 +3093,48 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
         mLayerSnapshotBuilder.update(args);
     }
 
+    // SPEC-0059 Stage 1b (Yasvara-FastFlip): 1-call Rust topology-invariant detector.
+    bool useYasFastFlip = false;
+    if (isYasFastFlipEnabled()) {
+        constexpr size_t kMaxFastFlipLayers = 32;
+        YasTopologyLayerPod pods[kMaxFastFlipLayers];
+        size_t podCount = 0;
+        bool overflowed = false;
+        mLayerSnapshotBuilder.forEachVisibleSnapshot([&](const frontend::LayerSnapshot& snap) {
+            if (podCount >= kMaxFastFlipLayers) {
+                overflowed = true;
+                return;
+            }
+            YasTopologyLayerPod& p = pods[podCount++];
+            p.layer_id = snap.sequence;
+            p.parent_id = static_cast<int32_t>(snap.uniqueSequence);
+            p.z_order = static_cast<int32_t>(snap.globalZ);
+            p.flags = (snap.isVisible ? 1u : 0u) | (snap.contentOpaque ? 2u : 0u) |
+                    (snap.isSecure ? 4u : 0u) |
+                    ((snap.backgroundBlurRadius > 0 || !snap.blurRegions.empty()) ? 8u : 0u);
+            p.bounds_l = snap.transformedBoundsWithoutTransparentRegion.left;
+            p.bounds_t = snap.transformedBoundsWithoutTransparentRegion.top;
+            p.bounds_r = snap.transformedBoundsWithoutTransparentRegion.right;
+            p.bounds_b = snap.transformedBoundsWithoutTransparentRegion.bottom;
+            p.alpha = snap.alpha;
+            p.blur_radius = static_cast<uint32_t>(
+                    snap.backgroundBlurRadius > 0 ? snap.backgroundBlurRadius : 0);
+        });
+        const bool hasStructural = overflowed || !mLayerSnapshotBuilder.lastUpdateWasFastPath() ||
+                mLayerSnapshotBuilder.hasAutoRefreshSnapshots() || mFrontEndDisplayInfosChanged ||
+                mForceFullDamage || !update.newLayers.empty() || !update.destroyedHandles.empty() ||
+                !mLayerLifecycleManager.getDestroyedLayers().empty() ||
+                mLayerLifecycleManager.getGlobalChanges().any(
+                        ~(Changes::Content | Changes::Buffer));
+        YasFastFlipDecision decision{};
+        yasvara_fastflip_eval(&mYasFastFlipState, pods, podCount, hasStructural ? 1u : 0u,
+                              &decision);
+        mYasFastFlipFastFrames.store(mYasFastFlipState.fast_frames, std::memory_order_relaxed);
+        mYasFastFlipFullFrames.store(mYasFastFlipState.full_frames, std::memory_order_relaxed);
+        mYasFastFlipStreak.store(mYasFastFlipState.steady_streak, std::memory_order_relaxed);
+        useYasFastFlip = (decision.is_topology_invariant != 0);
+    }
+
     if (mLayerLifecycleManager.getGlobalChanges().any(Changes::Geometry | Changes::Input |
                                                       Changes::Hierarchy | Changes::Visibility)) {
         mUpdateInputInfo = true;
@@ -2992,7 +3156,17 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
     bool newDataLatched = false;
     SFTRACE_NAME("DisplayCallbackAndStatsUpdates");
     mustComposite |= applyTransactionsLocked(update.transactions);
-    traverseLegacyLayers([&](Layer* layer) { layer->commitTransaction(); });
+    if (useYasFastFlip) {
+        for (const auto& tx : update.transactions) {
+            for (const auto& state : tx.states) {
+                if (auto it = mLegacyLayers.find(state.layerId); it != mLegacyLayers.end()) {
+                    it->second->commitTransaction();
+                }
+            }
+        }
+    } else {
+        traverseLegacyLayers([&](Layer* layer) { layer->commitTransaction(); });
+    }
     const nsecs_t latchTime = systemTime();
     bool unused = false;
 
@@ -3001,7 +3175,8 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
     bool isVideoLayerLatched = false;
 // QTI_END
 
-    for (auto& layer : mLayerLifecycleManager.getLayers()) {
+    auto latchOneLayer = [&](frontend::RequestedLayerState* layer)
+            FTL_FAKE_GUARD(kMainThreadContext) {
         if (layer->changes.test(frontend::RequestedLayerState::Changes::Created) &&
             layer->bgColorLayer) {
             sp<Layer> bgColorLayer = getFactory().createLayer(
@@ -3017,7 +3192,7 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
             layer->changes.test(frontend::RequestedLayerState::Changes::Destroyed)) {
             // Layer handle was created and immediately destroyed. It was destroyed before it
             // was added to the map.
-            continue;
+            return;
         }
         LLOG_ALWAYS_FATAL_WITH_TRACE_IF(it == mLegacyLayers.end(),
                                         "Couldnt find layer object for %s",
@@ -3034,7 +3209,7 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
                         .expectedPresentTime = expectedPresentTimeNs,
                 });
             }
-            continue;
+            return;
         }
 
         const bool bgColorOnly =
@@ -3066,6 +3241,15 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
         mQtiSFExtnIntf->qtiDolphinTrackBufferDecrement(it->second->getDebugName(),
                 it->second->getSequence(), *it->second->getPendingBufferCounter(), bounds,
                 focused, isVisible);
+    };
+    if (useYasFastFlip) {
+        for (auto* layer : mLayerLifecycleManager.getChangedLayers()) {
+            latchOneLayer(layer);
+        }
+    } else {
+        for (auto& layer : mLayerLifecycleManager.getLayers()) {
+            latchOneLayer(layer.get());
+        }
     }
 
     // Must flush after the latch loop so per-layer discards run first.
@@ -3093,16 +3277,26 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
 // QTI_END
 
     updateLayerHistory(latchTime);
-    mLayerSnapshotBuilder.forEachSnapshot([&](const frontend::LayerSnapshot& snapshot) {
-        // update output's dirty region if a snapshot is visible and its
-        // content is dirty or if a snapshot recently became invisible
-        if ((snapshot.isVisible && snapshot.contentDirty) ||
-            (!snapshot.isVisible && snapshot.changes.test(Changes::Visibility))) {
-            Region visibleReg;
-            visibleReg.set(snapshot.transformedBoundsWithoutTransparentRegion);
-            invalidateLayerStack(snapshot.outputFilter, visibleReg);
+    if (useYasFastFlip) {
+        for (const frontend::LayerSnapshot* snapshot : mLayerSnapshotBuilder.getDirtySnapshots()) {
+            if (snapshot->isVisible && snapshot->contentDirty) {
+                Region visibleReg;
+                visibleReg.set(snapshot->transformedBoundsWithoutTransparentRegion);
+                invalidateLayerStack(snapshot->outputFilter, visibleReg);
+            }
         }
-    });
+    } else {
+        mLayerSnapshotBuilder.forEachSnapshot([&](const frontend::LayerSnapshot& snapshot) {
+            // update output's dirty region if a snapshot is visible and its
+            // content is dirty or if a snapshot recently became invisible
+            if ((snapshot.isVisible && snapshot.contentDirty) ||
+                (!snapshot.isVisible && snapshot.changes.test(Changes::Visibility))) {
+                Region visibleReg;
+                visibleReg.set(snapshot.transformedBoundsWithoutTransparentRegion);
+                invalidateLayerStack(snapshot.outputFilter, visibleReg);
+            }
+        });
+    }
 
 // QTI_BEGIN: 2024-06-04: Display: sf: Upgrade legacy support to notify animation hint
     mQtiSFExtnIntf->qtiSetDisplayAnimating();
@@ -3693,13 +3887,86 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
     }
 
     traceCompositionSummary(layers);
+    const bool pantauSceneArmed = CC_UNLIKELY(pantau_tap_scene_armed());
+    const nsecs_t pantauSceneNowNs = pantauSceneArmed ? systemTime(SYSTEM_TIME_MONOTONIC) : 0;
+    if (CC_UNLIKELY(pantauSceneArmed)) {
+        gPantauSfTapRings.checkDeadline();
+    }
     for (auto& [layer, layerFE] : layers) {
         CompositionResult compositionResult{layerFE->stealCompositionResult()};
         if (layerFE->mSnapshot->hasEffect()) {
             compositedWorkload |= adpf::Workload::EFFECTS;
         }
+        const bool wasClient = (compositionResult.lastClientCompositionFence != nullptr);
+        if (CC_UNLIKELY(pantauSceneArmed && layerFE->mSnapshot && layerFE->mSnapshot->isVisible)) {
+            struct PrevSceneEntry {
+                int32_t id = 0;
+                uint64_t stateHash = 0;
+            };
+            static PrevSceneEntry sPrev[64];
+            static size_t sPrevCount = 0;
+            const auto& snap = *layerFE->mSnapshot;
+            const uint8_t bufState = snap.externalTexture
+                    ? 2u
+                    : ((snap.color.r > 0.f || snap.color.g > 0.f || snap.color.b > 0.f ||
+                        snap.color.a > 0.f)
+                               ? 1u
+                               : 0u);
+            const uint8_t compType = wasClient ? 1u : (bufState == 1u ? 2u : 0u);
+            const uint16_t alphaU16 = static_cast<uint16_t>(
+                    std::clamp<float>(snap.alpha * 65535.0f, 0.0f, 65535.0f));
+            const uint16_t blurR = static_cast<uint16_t>(
+                    std::clamp<int>(snap.backgroundBlurRadius, 0, 65535));
+            const uint64_t h = (static_cast<uint64_t>(snap.globalZ) << 40) ^
+                    (static_cast<uint64_t>(alphaU16) << 24) ^
+                    (static_cast<uint64_t>(blurR) << 8) ^
+                    (static_cast<uint64_t>(bufState) << 4) ^
+                    static_cast<uint64_t>(compType);
+            bool changed = true;
+            uint8_t deltaKind = 0; // Added
+            for (size_t i = 0; i < sPrevCount; ++i) {
+                if (sPrev[i].id == snap.sequence) {
+                    changed = (sPrev[i].stateHash != h) || wasClient;
+                    sPrev[i].stateHash = h;
+                    deltaKind = 1; // Changed
+                    break;
+                }
+            }
+            if (deltaKind == 0) {
+                if (sPrevCount < 64) {
+                    sPrev[sPrevCount++] = PrevSceneEntry{snap.sequence, h};
+                } else {
+                    sPrev[static_cast<uint32_t>(snap.sequence) & 63u] =
+                            PrevSceneEntry{snap.sequence, h};
+                }
+            }
+            if (changed) {
+                PantauLayerDeltaRec dr{};
+                dr.display_frame_ns = pantauSceneNowNs;
+                dr.name_hash = pantau_tap_fnv1a64(
+                        reinterpret_cast<const uint8_t*>(snap.name.data()), snap.name.size());
+                dr.layer_id = snap.sequence;
+                dr.uid = static_cast<uint32_t>(snap.uid);
+                dr.z = static_cast<int32_t>(snap.globalZ);
+                dr.left = static_cast<int16_t>(std::clamp<float>(
+                        snap.transformedBounds.left, -32768.f, 32767.f));
+                dr.top = static_cast<int16_t>(std::clamp<float>(
+                        snap.transformedBounds.top, -32768.f, 32767.f));
+                dr.right = static_cast<int16_t>(std::clamp<float>(
+                        snap.transformedBounds.right, -32768.f, 32767.f));
+                dr.bottom = static_cast<int16_t>(std::clamp<float>(
+                        snap.transformedBounds.bottom, -32768.f, 32767.f));
+                dr.alpha_u16 = alphaU16;
+                dr.bg_blur_radius = blurR;
+                dr.blur_regions = static_cast<uint8_t>(std::min<size_t>(snap.blurRegions.size(), 255));
+                dr.buffer_state = bufState;
+                dr.comp_type = compType;
+                dr.delta_kind = deltaKind;
+                pantau_tap_scene_push(PANTAU_TAP_MODE_ALL, &dr);
+            }
+        }
 
-        if (compositionResult.lastClientCompositionFence) {
+        if (wasClient) {
             layer->setWasClientComposed(compositionResult.lastClientCompositionFence);
         }
         if (com_android_graphics_libgui_flags_apply_picture_profiles()) {
@@ -7715,6 +7982,11 @@ void SurfaceFlinger::dumpAll(const DumpArgs& args, const std::string& compositio
 
     getRenderEngine().dump(result);
 
+    StringAppendF(&result, "yasFastFlip={fast=%" PRIu64 ", full=%" PRIu64 ", streak=%u}\n",
+                  mYasFastFlipFastFrames.load(std::memory_order_relaxed),
+                  mYasFastFlipFullFrames.load(std::memory_order_relaxed),
+                  mYasFastFlipStreak.load(std::memory_order_relaxed));
+
     result.append("ClientCache state:\n");
     ClientCache::getInstance().dump(result);
     DebugEGLImageTracker::getInstance()->dump(result);
@@ -7930,7 +8202,8 @@ status_t SurfaceFlinger::CheckTransactCodeCredentials(uint32_t code) {
     // Numbers from 1000 to 1047 and 20000 to 20002 are currently used for backdoors. The code
     // in onTransact verifies that the user is root, and has access to use SF.
     if ((code >= 1000 && code <= 1047)  ||
-        (code >= 20000 && code <= 20002) ) {
+        (code >= 20000 && code <= 20002) ||
+        code == PANTAU_SF_TAP_CODE) {
         ALOGV("Accessing SurfaceFlinger through backdoor code: %u", code);
         return OK;
     }
@@ -7961,6 +8234,23 @@ status_t SurfaceFlinger::onTransact(uint32_t code, const Parcel& data, Parcel* r
         SFTRACE_FORMAT("onTransact (backdoor) code %" PRId32, code);
         int n;
         switch (code) {
+            case PANTAU_SF_TAP_CODE: {
+                const uint32_t op = data.readUint32();
+                if (op == PANTAU_SF_TAP_OP_ARM) {
+                    const uint32_t mask = data.readUint32();
+                    const uint32_t uidMode = data.readUint32();
+                    const uint32_t ttlSec = data.readUint32();
+                    gPantauSfTapRings.arm(mask, uidMode, ttlSec);
+                    return NO_ERROR;
+                } else if (op == PANTAU_SF_TAP_OP_DRAIN) {
+                    gPantauSfTapRings.drainToParcel(reply, /*disarmAfter=*/false);
+                    return NO_ERROR;
+                } else if (op == PANTAU_SF_TAP_OP_DISARM) {
+                    gPantauSfTapRings.drainToParcel(reply, /*disarmAfter=*/true);
+                    return NO_ERROR;
+                }
+                return BAD_VALUE;
+            }
             case 1000: // Unused.
             case 1001:
                 return NAME_NOT_FOUND;

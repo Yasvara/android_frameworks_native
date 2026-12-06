@@ -18,6 +18,7 @@
 #include "BlurFilter.h"
 #include <SkBlendMode.h>
 #include <SkCanvas.h>
+#include <SkData.h>
 #include <SkM44.h>
 #include <SkPaint.h>
 #include <SkRRect.h>
@@ -36,6 +37,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 
 #include "RuntimeEffectManager.h"
@@ -373,7 +375,66 @@ BlurFilter::BlurFilter(RuntimeEffectManager& effectManager, const float maxCross
       : mMaxCrossFadeRadius(maxCrossFadeRadius),
         mMixEffect(effectManager.mKnownEffects[kBlurFilter_MixEffect]),
         mKacaFrostEffect(effectManager.mKnownEffects[kKacaSurface_FrostEffect]),
-        mKacaLiquidGlassEffect(effectManager.mKnownEffects[kKacaSurface_LiquidGlassEffect]) {}
+        mKacaLiquidGlassEffect(effectManager.mKnownEffects[kKacaSurface_LiquidGlassEffect]) {
+    auto resolveUniform = [](const sk_sp<SkRuntimeEffect>& fx, std::string_view name,
+                             size_t& outOff) -> bool {
+        const auto* u = fx ? fx->findUniform(name) : nullptr;
+        if (!u) return false;
+        outOff = u->offset;
+        return true;
+    };
+    auto resolveChild = [](const sk_sp<SkRuntimeEffect>& fx, std::string_view name,
+                           int& outIdx) -> bool {
+        const auto* c = fx ? fx->findChild(name) : nullptr;
+        if (!c || c->index < 0 || c->index >= 2) return false;
+        outIdx = c->index;
+        return true;
+    };
+
+    if (mMixEffect && mMixEffect->uniformSize() <= 32 && mMixEffect->children().size() == 2) {
+        mMixLayout.uniformBytes = mMixEffect->uniformSize();
+        mMixLayout.valid = resolveUniform(mMixEffect, "mixFactor", mMixLayout.mixFactorOff) &&
+                resolveChild(mMixEffect, "blurredInput", mMixLayout.blurredIdx) &&
+                resolveChild(mMixEffect, "originalInput", mMixLayout.originalIdx);
+    }
+    if (mKacaFrostEffect && mKacaFrostEffect->uniformSize() <= 128 &&
+        mKacaFrostEffect->children().size() == 2) {
+        mFrostLayout.uniformBytes = mKacaFrostEffect->uniformSize();
+        mFrostLayout.valid =
+                resolveUniform(mKacaFrostEffect, "uMixFactor", mFrostLayout.mixFactorOff) &&
+                resolveUniform(mKacaFrostEffect, "uSaturation", mFrostLayout.saturationOff) &&
+                resolveUniform(mKacaFrostEffect, "uLumaFloor", mFrostLayout.lumaFloorOff) &&
+                resolveUniform(mKacaFrostEffect, "uLumaCeil", mFrostLayout.lumaCeilOff) &&
+                resolveUniform(mKacaFrostEffect, "uLabClampMix", mFrostLayout.labClampMixOff) &&
+                resolveUniform(mKacaFrostEffect, "uLinearLightRgba", mFrostLayout.linearLightOff) &&
+                resolveUniform(mKacaFrostEffect, "uTintRgba", mFrostLayout.tintOff) &&
+                resolveUniform(mKacaFrostEffect, "uDitherLsb", mFrostLayout.ditherLsbOff) &&
+                resolveUniform(mKacaFrostEffect, "uOpticalStrength",
+                               mFrostLayout.opticalStrengthOff) &&
+                resolveChild(mKacaFrostEffect, "blurredInput", mFrostLayout.blurredIdx) &&
+                resolveChild(mKacaFrostEffect, "originalInput", mFrostLayout.originalIdx);
+    }
+    if (mKacaLiquidGlassEffect && mKacaLiquidGlassEffect->uniformSize() <= 192 &&
+        mKacaLiquidGlassEffect->children().size() == 2) {
+        mGlassLayout.uniformBytes = mKacaLiquidGlassEffect->uniformSize();
+        mGlassLayout.valid =
+                resolveUniform(mKacaLiquidGlassEffect, "uRectCenterHalf",
+                               mGlassLayout.rectCenterHalfOff) &&
+                resolveUniform(mKacaLiquidGlassEffect, "uCornerRadii",
+                               mGlassLayout.cornerRadiiOff) &&
+                resolveUniform(mKacaLiquidGlassEffect, "uSdfBevel", mGlassLayout.sdfBevelOff) &&
+                resolveUniform(mKacaLiquidGlassEffect, "uLensParams", mGlassLayout.lensParamsOff) &&
+                resolveUniform(mKacaLiquidGlassEffect, "uOpticalParams",
+                               mGlassLayout.opticalParamsOff) &&
+                resolveUniform(mKacaLiquidGlassEffect, "uColorParams",
+                               mGlassLayout.colorParamsOff) &&
+                resolveUniform(mKacaLiquidGlassEffect, "uTintRgba", mGlassLayout.tintOff) &&
+                resolveUniform(mKacaLiquidGlassEffect, "uOpticalStrength",
+                               mGlassLayout.opticalStrengthOff) &&
+                resolveChild(mKacaLiquidGlassEffect, "blurredInput", mGlassLayout.blurredIdx) &&
+                resolveChild(mKacaLiquidGlassEffect, "originalInput", mGlassLayout.originalIdx);
+    }
+}
 
 float BlurFilter::getMaxCrossFadeRadius() const {
     return mMaxCrossFadeRadius;
@@ -465,49 +526,108 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                                  inputMatrix);
     };
 
+    auto writeUniform = [](uint8_t* dst, size_t off, const auto& val) {
+        std::memcpy(dst + off, &val, sizeof(val));
+    };
+
     if (u.shader_path == YAS_KACA_PATH_LIQUID_GLASS && mKacaLiquidGlassEffect && input) {
-        SkRuntimeShaderBuilder builder(mKacaLiquidGlassEffect);
-        builder.child("blurredInput") = blurShader;
-        builder.child("originalInput") = makeInputShader();
-        builder.uniform("uRectCenterHalf") =
-                SkV4{bounds.centerX(), bounds.centerY(), bounds.width() * 0.5f,
-                     bounds.height() * 0.5f};
-        builder.uniform("uCornerRadii") = SkV4{rTL, rTR, rBR, rBL};
-        builder.uniform("uSdfBevel") =
-                SkV4{u.corner_extent, u.corner_exponent, u.bevel_width, u.inv_bevel_k};
-        builder.uniform("uLensParams") =
-                SkV4{u.refraction_px, u.falloff_p, u.end_p, u.inv_one_minus_end_p};
-        builder.uniform("uOpticalParams") =
-                SkV4{u.inv_medial_denom, u.rim_sharp_mix, u.dispersion, u.rim_intensity};
-        builder.uniform("uColorParams") =
-                SkV4{u.mix_factor, u.saturation, u.luma_ceiling, u.dither_lsb};
-        builder.uniform("uTintRgba") = SkV4{u.tint_r, u.tint_g, u.tint_b, u.tint_a};
-        builder.uniform("uOpticalStrength") = u.optical_strength;
-        paint.setShader(builder.makeShader());
+        if (mGlassLayout.valid) {
+            alignas(16) uint8_t uBuf[192] = {};
+            writeUniform(uBuf, mGlassLayout.rectCenterHalfOff,
+                         SkV4{bounds.centerX(), bounds.centerY(), bounds.width() * 0.5f,
+                              bounds.height() * 0.5f});
+            writeUniform(uBuf, mGlassLayout.cornerRadiiOff, SkV4{rTL, rTR, rBR, rBL});
+            writeUniform(uBuf, mGlassLayout.sdfBevelOff,
+                         SkV4{u.corner_extent, u.corner_exponent, u.bevel_width, u.inv_bevel_k});
+            writeUniform(uBuf, mGlassLayout.lensParamsOff,
+                         SkV4{u.refraction_px, u.falloff_p, u.end_p, u.inv_one_minus_end_p});
+            writeUniform(uBuf, mGlassLayout.opticalParamsOff,
+                         SkV4{u.inv_medial_denom, u.rim_sharp_mix, u.dispersion, u.rim_intensity});
+            writeUniform(uBuf, mGlassLayout.colorParamsOff,
+                         SkV4{u.mix_factor, u.saturation, u.luma_ceiling, u.dither_lsb});
+            writeUniform(uBuf, mGlassLayout.tintOff, SkV4{u.tint_r, u.tint_g, u.tint_b, u.tint_a});
+            writeUniform(uBuf, mGlassLayout.opticalStrengthOff, u.optical_strength);
+            sk_sp<SkShader> children[2];
+            children[mGlassLayout.blurredIdx] = std::move(blurShader);
+            children[mGlassLayout.originalIdx] = makeInputShader();
+            paint.setShader(mKacaLiquidGlassEffect->makeShader(
+                    SkData::MakeWithCopy(uBuf, mGlassLayout.uniformBytes), children, 2));
+        } else {
+            SkRuntimeShaderBuilder builder(mKacaLiquidGlassEffect);
+            builder.child("blurredInput") = blurShader;
+            builder.child("originalInput") = makeInputShader();
+            builder.uniform("uRectCenterHalf") =
+                    SkV4{bounds.centerX(), bounds.centerY(), bounds.width() * 0.5f,
+                         bounds.height() * 0.5f};
+            builder.uniform("uCornerRadii") = SkV4{rTL, rTR, rBR, rBL};
+            builder.uniform("uSdfBevel") =
+                    SkV4{u.corner_extent, u.corner_exponent, u.bevel_width, u.inv_bevel_k};
+            builder.uniform("uLensParams") =
+                    SkV4{u.refraction_px, u.falloff_p, u.end_p, u.inv_one_minus_end_p};
+            builder.uniform("uOpticalParams") =
+                    SkV4{u.inv_medial_denom, u.rim_sharp_mix, u.dispersion, u.rim_intensity};
+            builder.uniform("uColorParams") =
+                    SkV4{u.mix_factor, u.saturation, u.luma_ceiling, u.dither_lsb};
+            builder.uniform("uTintRgba") = SkV4{u.tint_r, u.tint_g, u.tint_b, u.tint_a};
+            builder.uniform("uOpticalStrength") = u.optical_strength;
+            paint.setShader(builder.makeShader());
+        }
     } else if (u.shader_path == YAS_KACA_PATH_FROST && mKacaFrostEffect) {
-        SkRuntimeShaderBuilder builder(mKacaFrostEffect);
-        builder.child("blurredInput") = blurShader;
         // At steady state (mix_factor >= 0.999), the shader's uniform branch skips originalInput;
         // bind blurShader as dummy child so we never touch an un-isolated framebuffer snapshot.
-        builder.child("originalInput") =
+        sk_sp<SkShader> origShader =
                 (u.mix_factor < 0.999f && input) ? makeInputShader() : blurShader;
-        builder.uniform("uMixFactor") = u.mix_factor;
-        builder.uniform("uSaturation") = u.saturation;
-        builder.uniform("uLumaFloor") = u.luma_floor;
-        builder.uniform("uLumaCeil") = u.luma_ceiling;
-        builder.uniform("uLabClampMix") = u.lab_clamp_mix;
-        builder.uniform("uLinearLightRgba") =
-                SkV4{u.linear_light_r, u.linear_light_g, u.linear_light_b, u.linear_light_a};
-        builder.uniform("uTintRgba") = SkV4{u.tint_r, u.tint_g, u.tint_b, u.tint_a};
-        builder.uniform("uDitherLsb") = u.dither_lsb;
-        builder.uniform("uOpticalStrength") = u.optical_strength;
-        paint.setShader(builder.makeShader());
+        if (mFrostLayout.valid) {
+            alignas(16) uint8_t uBuf[128] = {};
+            writeUniform(uBuf, mFrostLayout.mixFactorOff, u.mix_factor);
+            writeUniform(uBuf, mFrostLayout.saturationOff, u.saturation);
+            writeUniform(uBuf, mFrostLayout.lumaFloorOff, u.luma_floor);
+            writeUniform(uBuf, mFrostLayout.lumaCeilOff, u.luma_ceiling);
+            writeUniform(uBuf, mFrostLayout.labClampMixOff, u.lab_clamp_mix);
+            writeUniform(uBuf, mFrostLayout.linearLightOff,
+                         SkV4{u.linear_light_r, u.linear_light_g, u.linear_light_b,
+                              u.linear_light_a});
+            writeUniform(uBuf, mFrostLayout.tintOff, SkV4{u.tint_r, u.tint_g, u.tint_b, u.tint_a});
+            writeUniform(uBuf, mFrostLayout.ditherLsbOff, u.dither_lsb);
+            writeUniform(uBuf, mFrostLayout.opticalStrengthOff, u.optical_strength);
+            sk_sp<SkShader> children[2];
+            children[mFrostLayout.blurredIdx] = std::move(blurShader);
+            children[mFrostLayout.originalIdx] = std::move(origShader);
+            paint.setShader(mKacaFrostEffect->makeShader(
+                    SkData::MakeWithCopy(uBuf, mFrostLayout.uniformBytes), children, 2));
+        } else {
+            SkRuntimeShaderBuilder builder(mKacaFrostEffect);
+            builder.child("blurredInput") = blurShader;
+            builder.child("originalInput") = std::move(origShader);
+            builder.uniform("uMixFactor") = u.mix_factor;
+            builder.uniform("uSaturation") = u.saturation;
+            builder.uniform("uLumaFloor") = u.luma_floor;
+            builder.uniform("uLumaCeil") = u.luma_ceiling;
+            builder.uniform("uLabClampMix") = u.lab_clamp_mix;
+            builder.uniform("uLinearLightRgba") =
+                    SkV4{u.linear_light_r, u.linear_light_g, u.linear_light_b, u.linear_light_a};
+            builder.uniform("uTintRgba") = SkV4{u.tint_r, u.tint_g, u.tint_b, u.tint_a};
+            builder.uniform("uDitherLsb") = u.dither_lsb;
+            builder.uniform("uOpticalStrength") = u.optical_strength;
+            paint.setShader(builder.makeShader());
+        }
     } else if (blurRadius < mMaxCrossFadeRadius) {
-        SkRuntimeShaderBuilder blurBuilder(mMixEffect);
-        blurBuilder.child("blurredInput") = blurShader;
-        blurBuilder.child("originalInput") = makeInputShader();
-        blurBuilder.uniform("mixFactor") = blurRadius / mMaxCrossFadeRadius;
-        paint.setShader(blurBuilder.makeShader());
+        const float mixFactor = blurRadius / mMaxCrossFadeRadius;
+        if (mMixLayout.valid) {
+            alignas(16) uint8_t uBuf[32] = {};
+            writeUniform(uBuf, mMixLayout.mixFactorOff, mixFactor);
+            sk_sp<SkShader> children[2];
+            children[mMixLayout.blurredIdx] = std::move(blurShader);
+            children[mMixLayout.originalIdx] = makeInputShader();
+            paint.setShader(mMixEffect->makeShader(
+                    SkData::MakeWithCopy(uBuf, mMixLayout.uniformBytes), children, 2));
+        } else {
+            SkRuntimeShaderBuilder blurBuilder(mMixEffect);
+            blurBuilder.child("blurredInput") = blurShader;
+            blurBuilder.child("originalInput") = makeInputShader();
+            blurBuilder.uniform("mixFactor") = mixFactor;
+            paint.setShader(blurBuilder.makeShader());
+        }
     } else {
         paint.setShader(blurShader);
     }

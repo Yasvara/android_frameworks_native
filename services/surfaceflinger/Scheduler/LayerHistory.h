@@ -32,6 +32,7 @@
 #include <ftl/small_map.h>
 #include <utils/RefBase.h>
 #include <utils/Timers.h>
+#include <yasvara_compositor_ffi.h>
 
 #include <memory>
 #include <mutex>
@@ -171,6 +172,7 @@ private:
     // validity of each map.
     LayerInfos mActiveLayerInfos GUARDED_BY(mLock);
     LayerInfos mInactiveLayerInfos GUARDED_BY(mLock);
+    YasLayerDirtyGate mYasLayerGate GUARDED_BY(mLock) = {};
 
     // TODO: Track display areas on a per-display basis rather than as a single global state.
     uint32_t mDisplayArea = 0;

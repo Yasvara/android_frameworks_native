@@ -115,6 +115,7 @@ filegroup {
         "skia/filters/MouriMap.cpp",
         "skia/filters/RuntimeEffectManager.cpp",
         "skia/filters/StretchShaderFactory.cpp",
+        "skia/filters/VkKawaseBlur.cpp",
     ],
 }
 
@@ -159,6 +160,8 @@ cc_library_static {
     ],
     whole_static_libs: [
         "libyasvara_kaca_rs",
+        "libyasvara_compositor_rs",
+        "libpantau_tap_sf",
     ],
     header_libs: [
         "libtonemap_headers",

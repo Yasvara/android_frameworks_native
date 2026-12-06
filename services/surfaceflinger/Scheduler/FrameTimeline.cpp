@@ -21,6 +21,7 @@
 #include <android-base/stringprintf.h>
 #include <common/FlagManager.h>
 #include <common/trace.h>
+#include <pantau_tap.h>
 #include <utils/Log.h>
 
 #include <chrono>
@@ -1120,6 +1121,48 @@ void SurfaceFrame::onCommitNotComposited(Fps refreshRate, Fps displayFrameRender
                        nullptr);
 }
 
+void SurfaceFrame::emitPantauTap(nsecs_t signalTime, int32_t sfStartUs, int32_t sfEndUs,
+                                 int32_t sfGpuUs, int32_t displayJankLegacy, Fps refreshRate,
+                                 Fps renderRate, bool displayGpuComp) {
+    const uint32_t uid = static_cast<uint32_t>(mOwnerUid);
+    if (!pantau_tap_frame_armed(uid)) {
+        return;
+    }
+    const auto relUs = [signalTime](nsecs_t ts) -> int32_t {
+        if (ts <= 0 || signalTime <= 0) return 0;
+        const int64_t d = (ts - signalTime) / 1000;
+        return static_cast<int32_t>(std::clamp<int64_t>(d, INT32_MIN, INT32_MAX));
+    };
+    PantauFrameRec rec{};
+    {
+        std::scoped_lock lock(mMutex);
+        rec.present_ns = signalTime;
+        rec.vsync_token = mToken;
+        rec.uid = uid;
+        rec.layer_id = mLayerId;
+        rec.act_start_us = relUs(mActuals.startTime);
+        rec.act_queue_us = relUs(mActualQueueTime);
+        rec.act_end_us = relUs(mActuals.endTime);
+        rec.sf_start_us = sfStartUs;
+        rec.sf_end_us = sfEndUs;
+        rec.sf_gpu_us = sfGpuUs;
+        rec.jank_legacy = static_cast<uint16_t>(mJankType.legacy() & 0xffff);
+        rec.jank_exp = static_cast<uint16_t>(mJankType.experimental() & 0xffff);
+        rec.display_jank = static_cast<uint16_t>(displayJankLegacy & 0xffff);
+        rec.refresh_hz = static_cast<uint16_t>(std::lround(refreshRate.getValue()));
+        rec.render_hz = static_cast<uint16_t>(std::lround(renderRate.getValue()));
+        rec.jank_score_x100 = static_cast<uint16_t>(
+                std::clamp<float>(mJankScore * 100.0f, 0.0f, 65535.0f));
+        rec.prediction_state = static_cast<uint8_t>(mPredictionState);
+        rec.present_state = static_cast<uint8_t>(mPresentState);
+        uint8_t flags = 0;
+        if (mGpuComposition || displayGpuComp) flags |= PANTAU_FRAME_FLAG_GPU_COMP;
+        if (mPresentState == PresentState::Dropped) flags |= PANTAU_FRAME_FLAG_DROPPED;
+        rec.flags = flags;
+    }
+    pantau_tap_frame_push(uid, &rec);
+}
+
 void SurfaceFrame::tracePredictions(int64_t displayFrameToken, nsecs_t monoBootOffset,
                                     bool filterFramesBeforeTraceStarts) const {
     int64_t expectedTimelineCookie = mTraceCookieCounter.getCookieForTracing();
@@ -1748,6 +1791,41 @@ void FrameTimeline::DisplayFrame::onPresent(nsecs_t signalTime,
     for (auto& surfaceFrame : mSurfaceFrames) {
         surfaceFrame->onPresent(signalTime, mJankType.legacy(), mJankType.experimental(),
                                 mRefreshRate, mRenderRate, deadlineDelta, displayPresentJitter);
+    }
+
+    // SPEC-0047 M3 (Pantau/Jejak): single relaxed atomic load (< 2 ns) when disarmed.
+    if (CC_UNLIKELY(__atomic_load_n(&pantau_tap_frame_ch, __ATOMIC_RELAXED) != 0u)) {
+        const auto relUs = [signalTime](nsecs_t ts) -> int32_t {
+            if (ts <= 0 || signalTime <= 0) return 0;
+            const int64_t d = (ts - signalTime) / 1000;
+            return static_cast<int32_t>(std::clamp<int64_t>(d, INT32_MIN, INT32_MAX));
+        };
+        const int32_t sfStartUs = relUs(mSurfaceFlingerActuals.startTime);
+        const int32_t sfEndUs = relUs(mSurfaceFlingerActuals.endTime);
+        const bool hasGpuFence = mGpuFence != nullptr && mGpuFence->isValid();
+        const nsecs_t gpuSig = hasGpuFence ? mGpuFence->getCachedSignalTime() : 0;
+        const int32_t sfGpuUs = (gpuSig > 0 && gpuSig != Fence::SIGNAL_TIME_PENDING)
+                ? relUs(gpuSig)
+                : 0;
+        if (!mSurfaceFrames.empty()) {
+            for (const auto& sf : mSurfaceFrames) {
+                sf->emitPantauTap(signalTime, sfStartUs, sfEndUs, sfGpuUs, mJankType.legacy(),
+                                  mRefreshRate, mRenderRate, hasGpuFence);
+            }
+        } else if (pantau_tap_frame_armed(0u)) {
+            PantauFrameRec rec{};
+            rec.present_ns = signalTime;
+            rec.vsync_token = mToken;
+            rec.sf_start_us = sfStartUs;
+            rec.sf_end_us = sfEndUs;
+            rec.sf_gpu_us = sfGpuUs;
+            rec.display_jank = static_cast<uint16_t>(mJankType.legacy() & 0xffff);
+            rec.refresh_hz = static_cast<uint16_t>(std::lround(mRefreshRate.getValue()));
+            rec.render_hz = static_cast<uint16_t>(std::lround(mRenderRate.getValue()));
+            rec.present_state = 1;
+            rec.flags = hasGpuFence ? PANTAU_FRAME_FLAG_GPU_COMP : 0u;
+            pantau_tap_frame_push(0u, &rec);
+        }
     }
 }
 

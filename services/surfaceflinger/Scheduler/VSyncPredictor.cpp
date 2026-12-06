@@ -33,6 +33,7 @@
 #include <cutils/compiler.h>
 #include <cutils/properties.h>
 #include <ftl/concat.h>
+#include <ftl/small_vector.h>
 #include <utils/Log.h>
 
 #include "RefreshRateSelector.h"
@@ -130,7 +131,7 @@ bool VSyncPredictor::validate(nsecs_t timestamp) const {
 
 nsecs_t VSyncPredictor::currentPeriod() const {
     std::lock_guard lock(mMutex);
-    return mRateMap.find(idealPeriod())->second.slope;
+    return mActiveModel.slope;
 }
 
 Period VSyncPredictor::minFramePeriod() const {
@@ -139,8 +140,7 @@ Period VSyncPredictor::minFramePeriod() const {
 }
 
 Period VSyncPredictor::minFramePeriodLocked() const {
-    const auto slope = mRateMap.find(idealPeriod())->second.slope;
-    return Period::fromNs(slope * mNumVsyncsForFrame);
+    return Period::fromNs(mActiveModel.slope * mNumVsyncsForFrame);
 }
 
 bool VSyncPredictor::addVsyncTimestamp(nsecs_t timestamp) {
@@ -191,7 +191,8 @@ bool VSyncPredictor::addVsyncTimestamp(nsecs_t timestamp) {
         // only one sample. Instead, we anchor the model to the latest pulse (mOldestVsync)
         // and trust that the hardware is running at the ideal period. Setting intercept to 0
         // makes the next prediction exactly: last_pulse + ideal_period.
-        mRateMap[idealPeriod()] = {idealPeriod(), 0};
+        mActiveModel = {idealPeriod(), 0};
+        mRateMap[idealPeriod()] = mActiveModel;
         return true;
     }
 
@@ -210,8 +211,8 @@ bool VSyncPredictor::addVsyncTimestamp(nsecs_t timestamp) {
     //
     // intercept = mean(Y) - slope * mean(X)
     //
-    std::vector<nsecs_t> vsyncTS(numSamples);
-    std::vector<nsecs_t> ordinals(numSamples);
+    ftl::SmallVector<nsecs_t, 32> vsyncTS;
+    ftl::SmallVector<nsecs_t, 32> ordinals;
 
     // Normalizing to the oldest timestamp cuts down on error in calculating the intercept.
     auto it = mRateMap.find(idealPeriod());
@@ -222,24 +223,22 @@ bool VSyncPredictor::addVsyncTimestamp(nsecs_t timestamp) {
 
     nsecs_t meanTS = 0;
     nsecs_t meanOrdinal = 0;
-    size_t vsyncIndex = 0;
     for (size_t i = 0; i < mTimestamps.size(); i++) {
         // Timestamp outside the threshold are not used for the calculation as the older
         // timestamps accumulate drifts and causes the anticipatedPeriod and intercept to
         // reflect that drift which no longer aligns with the current system state.
         if (!isVsyncWithinThreshold(timestamp, mTimestamps[i])) continue;
         const auto ts = mTimestamps[i] - oldestTs;
-        vsyncTS[vsyncIndex] = ts;
+        vsyncTS.push_back(ts);
         meanTS += ts;
 
         const auto ordinal = idealPeriod() == 0
                 ? 0
-                : (vsyncTS[vsyncIndex] + idealPeriod() / 2) / idealPeriod() * kScalingFactor;
-        ordinals[vsyncIndex] = ordinal;
+                : (ts + idealPeriod() / 2) / idealPeriod() * kScalingFactor;
+        ordinals.push_back(ordinal);
         meanOrdinal += ordinal;
-        ++vsyncIndex;
     }
-    LOG_FATAL_IF(vsyncIndex != numSamples,
+    LOG_FATAL_IF(vsyncTS.size() != numSamples,
                  "samples size does not match with the number of vsyncs in window for prediction");
 
     meanTS /= numSamples;
@@ -258,7 +257,8 @@ bool VSyncPredictor::addVsyncTimestamp(nsecs_t timestamp) {
     }
 
     if (CC_UNLIKELY(bottom == 0)) {
-        it->second = {idealPeriod(), 0};
+        mActiveModel = {idealPeriod(), 0};
+        it->second = mActiveModel;
         clearTimestamps(/* clearTimelines */ true);
         return false;
     }
@@ -268,7 +268,8 @@ bool VSyncPredictor::addVsyncTimestamp(nsecs_t timestamp) {
 
     auto const percent = std::abs(anticipatedPeriod - idealPeriod()) * kMaxPercent / idealPeriod();
     if (percent >= kOutlierTolerancePercent) {
-        it->second = {idealPeriod(), 0};
+        mActiveModel = {idealPeriod(), 0};
+        it->second = mActiveModel;
         clearTimestamps(/* clearTimelines */ true);
         return false;
     }
@@ -276,7 +277,8 @@ bool VSyncPredictor::addVsyncTimestamp(nsecs_t timestamp) {
     traceInt64("VSP-period", anticipatedPeriod);
     traceInt64("VSP-intercept", intercept);
 
-    it->second = {anticipatedPeriod, intercept};
+    mActiveModel = {anticipatedPeriod, intercept};
+    it->second = mActiveModel;
 
     ALOGV("model update ts %" PRIu64 ": %" PRId64 " slope: %" PRId64 " intercept: %" PRId64,
           mId.value, timestamp, anticipatedPeriod, intercept);
@@ -533,8 +535,12 @@ void VSyncPredictor::setDisplayModePtr(ftl::NonNull<DisplayModePtr> modePtr) {
         mRateMap.erase(mRateMap.begin());
     }
 
-    if (mRateMap.find(idealPeriod()) == mRateMap.end()) {
-        mRateMap[idealPeriod()] = {idealPeriod(), 0};
+    auto it = mRateMap.find(idealPeriod());
+    if (it == mRateMap.end()) {
+        mActiveModel = {idealPeriod(), 0};
+        mRateMap[idealPeriod()] = mActiveModel;
+    } else {
+        mActiveModel = it->second;
     }
 
     if (clearTimelines) {
@@ -552,7 +558,7 @@ Duration VSyncPredictor::ensureMinFrameDurationIsKept(TimePoint expectedPresentT
         return 0ns;
     }
 
-    const auto currentPeriod = mRateMap.find(idealPeriod())->second.slope;
+    const auto currentPeriod = mActiveModel.slope;
     const auto threshold = currentPeriod / 2;
     const auto minFramePeriod = minFramePeriodLocked();
 
@@ -598,7 +604,7 @@ void VSyncPredictor::onFrameBegin(TimePoint expectedPresentTime, FrameTime lastS
                                                   lastConfirmedPresentTime.ns()) /
                                        1e6f);
     }
-    const auto currentPeriod = mRateMap.find(idealPeriod())->second.slope;
+    const auto currentPeriod = mActiveModel.slope;
     const auto threshold = currentPeriod / 2;
     mPastExpectedPresentTimes.push_back(expectedPresentTime);
 
@@ -633,7 +639,7 @@ void VSyncPredictor::onFrameMissed(TimePoint expectedPresentTime) {
     if (!mDisplayModePtr->getVrrConfig()) return;
 
     // We don't know when the frame is going to be presented, so we assume it missed one vsync
-    const auto currentPeriod = mRateMap.find(idealPeriod())->second.slope;
+    const auto currentPeriod = mActiveModel.slope;
     const auto lastConfirmedPresentTime =
             TimePoint::fromNs(expectedPresentTime.ns() + currentPeriod);
 
@@ -649,7 +655,7 @@ VSyncPredictor::Model VSyncPredictor::getVSyncPredictionModel() const {
 }
 
 VSyncPredictor::Model VSyncPredictor::getVSyncPredictionModelLocked() const {
-    return mRateMap.find(idealPeriod())->second;
+    return mActiveModel;
 }
 
 void VSyncPredictor::clearTimestamps(bool clearTimelines) {
@@ -757,7 +763,8 @@ VSyncTracker::HwVsyncStability VSyncPredictor::calculateVsyncStability(nsecs_t t
 void VSyncPredictor::resetModel() {
     SFTRACE_CALL();
     std::lock_guard lock(mMutex);
-    mRateMap[idealPeriod()] = {idealPeriod(), 0};
+    mActiveModel = {idealPeriod(), 0};
+    mRateMap[idealPeriod()] = mActiveModel;
     clearTimestamps(/* clearTimelines */ true);
 }
 

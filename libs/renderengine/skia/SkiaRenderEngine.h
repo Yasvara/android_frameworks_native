@@ -38,6 +38,8 @@
 #include <mutex>
 #include <unordered_map>
 
+#include <yasvara_compositor_ffi.h>
+
 #include "AutoBackendTexture.h"
 #include "BoxShadowUtils.h"
 #include "RenderDocUtils.h"
@@ -252,6 +254,11 @@ private:
 
     sp<Fence> mLastDrawFence;
     BlurFilter* mBlurFilter = nullptr;
+
+    // SPEC-0059 Stage 1 (Kaca-RT): Rust static-backdrop zero-pass blur cache.
+    YasBackdropCacheState mBackdropBlurCacheState{};
+    sk_sp<SkImage> mCachedBackdropBlurImage;
+    uint64_t mBackdropSkipDrawFrames = 0;
 
     // Object to capture commands send to Skia.
     std::unique_ptr<SkiaCapture> mCapture;

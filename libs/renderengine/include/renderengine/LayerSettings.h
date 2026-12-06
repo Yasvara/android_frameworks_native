@@ -84,6 +84,9 @@ struct Buffer {
     bool isOpaque = false;
 
     float maxLuminanceNits = 0.0;
+
+    // Monotonic buffer frame number for SPEC-0059 Kaca-RT static-backdrop blur cache.
+    uint64_t frameNumber = 0;
 };
 
 // Metadata describing the layer geometry.

@@ -457,10 +457,36 @@ const char* IPCThreadState::getCallingSid() const
     return mCallingSid;
 }
 
+static inline uid_t getCachedProcessUid() {
+#if defined(__ANDROID__)
+    // Cache non-root process UID (>= AID_SYSTEM) keyed by Bionic's TLS-cached getpid(),
+    // eliminating per-Looper-message getuid() syscalls without ever caching root/Zygote UIDs
+    // or risking stale values across fork()/clone().
+    static std::atomic<uint64_t> sCachedPidUid{0};
+    const uint32_t pid = static_cast<uint32_t>(getpid());
+    const uint64_t cached = sCachedPidUid.load(std::memory_order_relaxed);
+    if (__builtin_expect(static_cast<uint32_t>(cached >> 32) == pid, 1)) {
+        const uid_t uid = static_cast<uid_t>(cached & 0xFFFFFFFFu);
+        if (__builtin_expect(uid >= 1000, 1)) {
+            return uid;
+        }
+    }
+    const uid_t uid = getuid();
+    if (uid >= 1000) {
+        const uint64_t packed =
+                (static_cast<uint64_t>(pid) << 32) | static_cast<uint32_t>(uid);
+        sCachedPidUid.store(packed, std::memory_order_relaxed);
+    }
+    return uid;
+#else
+    return getuid();
+#endif
+}
+
 uid_t IPCThreadState::getCallingUid() const
 {
     checkContextIsBinderForUse(__func__);
-    return mCallingUid.has_value() ? mCallingUid.value() : getuid();
+    return mCallingUid.has_value() ? mCallingUid.value() : getCachedProcessUid();
 }
 
 const IPCThreadState::SpGuard* IPCThreadState::pushGetCallingSpGuard(const SpGuard* guard) {
@@ -565,7 +591,7 @@ static_assert(unpackCallingPid(packCallingIdentity(false, 1000, -1)) == -1,
 int64_t IPCThreadState::clearCallingIdentity()
 {
     // ignore mCallingSid for legacy reasons
-    uid_t callingUid = mCallingUid.has_value() ? mCallingUid.value() : getuid();
+    uid_t callingUid = mCallingUid.has_value() ? mCallingUid.value() : getCachedProcessUid();
     int64_t token = packCallingIdentity(mHasExplicitIdentity, callingUid, mCallingPid);
     clearCaller();
     mHasExplicitIdentity = true;

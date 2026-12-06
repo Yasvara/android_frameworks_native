@@ -415,6 +415,10 @@ bool LayerSnapshotBuilder::tryFastUpdate(const Args& args) {
         for (auto it = range.first; it != range.second; it++) {
             it->second->merge(*requested, forceUpdate, args.displayChanges, args.forceFullDamage,
                               primaryDisplayRotationFlags, args.shaderRegistry);
+            mDirtySnapshots.push_back(it->second);
+            if (it->second->autoRefresh) {
+                mHasAutoRefreshSnapshots = true;
+            }
         }
     }
 
@@ -564,13 +568,31 @@ void LayerSnapshotBuilder::updateSnapshots(const Args& args) {
 }
 
 void LayerSnapshotBuilder::update(const Args& args) {
-    for (auto& snapshot : mSnapshots) {
-        clearChanges(*snapshot);
+    if (mAllSnapshotsDirty || mHasAutoRefreshSnapshots) {
+        bool anyAutoRefresh = false;
+        for (auto& snapshot : mSnapshots) {
+            clearChanges(*snapshot);
+            if (snapshot->autoRefresh) {
+                anyAutoRefresh = true;
+            }
+        }
+        mHasAutoRefreshSnapshots = anyAutoRefresh;
+        mAllSnapshotsDirty = false;
+        mDirtySnapshots.clear();
+    } else if (!mDirtySnapshots.empty()) {
+        for (LayerSnapshot* snapshot : mDirtySnapshots) {
+            clearChanges(*snapshot);
+        }
+        mDirtySnapshots.clear();
     }
 
     if (tryFastUpdate(args) && args.mergeableHierarchyManager == nullptr) {
+        mLastUpdateWasFastPath = true;
         return;
     }
+    mAllSnapshotsDirty = true;
+    mDirtySnapshots.clear();
+    mLastUpdateWasFastPath = false;
     updateSnapshots(args);
 }
 

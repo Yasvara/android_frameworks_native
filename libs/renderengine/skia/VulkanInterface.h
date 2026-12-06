@@ -55,6 +55,13 @@ public:
     bool isProtected() const { return mIsProtected; }
     bool isRealtimePriority() const { return mIsRealtimePriority; }
 
+    VkInstance instance() const { return mInstance; }
+    VkPhysicalDevice physicalDevice() const { return mPhysicalDevice; }
+    VkDevice device() const { return mDevice; }
+    VkQueue queue() const { return mQueue; }
+    uint32_t queueFamilyIndex() const { return static_cast<uint32_t>(mQueueIndex); }
+    const skgpu::VulkanGetProc& getProc() const { return mGrGetProc; }
+
     uint32_t driverVersion() const { return mPhysicalDeviceProperties.driverVersion; }
 
     void appendVulkanInfoToDump(std::string& result) const;

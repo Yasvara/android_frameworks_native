@@ -116,6 +116,11 @@ public:
 
     bool hasMergedSnapshots() const { return !mMergedSnapshots.empty(); }
 
+    // SPEC-0059 Stage 1b (Yasvara-FastFlip): O(dirty) snapshot fast-path queries.
+    bool lastUpdateWasFastPath() const { return mLastUpdateWasFastPath; }
+    bool hasAutoRefreshSnapshots() const { return mHasAutoRefreshSnapshots; }
+    const std::vector<LayerSnapshot*>& getDirtySnapshots() const { return mDirtySnapshots; }
+
     // Visit each snapshot interesting to input reverse z-order
     void forEachInputSnapshot(const ConstVisitor& visitor) const;
 
@@ -199,6 +204,10 @@ private:
     int mNumInterestingSnapshots = 0;
     bool mHasMirrorRequests = false;
     bool mSnapshotsHaveMirrorCrop = false;
+    std::vector<LayerSnapshot*> mDirtySnapshots;
+    bool mAllSnapshotsDirty = true;
+    bool mHasAutoRefreshSnapshots = false;
+    bool mLastUpdateWasFastPath = false;
 };
 
 } // namespace android::surfaceflinger::frontend

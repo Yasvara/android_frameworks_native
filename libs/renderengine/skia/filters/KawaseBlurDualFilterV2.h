@@ -24,6 +24,7 @@
 
 #include "../AutoBackendTexture.h"
 #include "RuntimeEffectManager.h"
+#include "VkKawaseBlur.h"
 #include "ui/Size.h"
 
 namespace android {
@@ -52,7 +53,7 @@ public:
                                                     4 * kInverseInputScale, 8 * kInverseInputScale};
 
     explicit KawaseBlurDualFilterV2(RuntimeEffectManager& effectManager);
-    virtual ~KawaseBlurDualFilterV2() {}
+    virtual ~KawaseBlurDualFilterV2();
 
     // Execute blur, saving it to a texture
     sk_sp<SkImage> generateTemporaryImage(SkiaGpuContext* context, const DisplaySettings& display,
@@ -68,7 +69,28 @@ public:
     // memory is extremely limited.
     void preallocateBuffers(SkiaGpuContext* context, ui::Size size) override;
 
+    void markPrimaryOutputCached() const override;
+    bool preservePrimaryOutputForSecondaryPass(SkiaGpuContext* context,
+                                               const DisplaySettings& display) const override;
+
 private:
+    struct UpSampleLayout {
+        size_t uniformBytes = 0;
+        size_t blurOffsetOff = 0;
+        size_t crossFadeOff = 0;
+        size_t weightedCrossFadeOff = 0;
+        bool valid = false;
+    };
+
+    struct KacaPassLayout {
+        size_t uniformBytes = 0;
+        size_t offsetOff = 0;
+        size_t clampMaxOff = 0;
+        size_t crossFadeOff = 0;
+        size_t weightedCrossFadeOff = 0;
+        bool valid = false;
+    };
+
     static constexpr uint64_t kUnprotectedUsageFlags =
             BufferUsage::GPU_RENDER_TARGET | BufferUsage::GPU_TEXTURE;
     static constexpr uint64_t kProtectedUsageFlags =
@@ -82,22 +104,34 @@ private:
     sk_sp<SkRuntimeEffect> mKacaDownEffect;
     sk_sp<SkRuntimeEffect> mKacaUpEffect;
 
+    UpSampleLayout mUpSampleLayout;
+    KacaPassLayout mKacaDownLayout;
+    KacaPassLayout mKacaUpLayout;
+
     mutable float mLastOutputInvScale = kInverseInputScale;
+    mutable bool mLastOutputWasKaca = false;
+    mutable bool mPrimaryOutputPinned = false;
+    mutable bool mPinnedOutputWasKaca = false;
 
     mutable AutoBackendTexture::CleanupManager mTextureCleanupMgr GUARDED_BY(mRenderingMutex);
     // Mutex guarding rendering operations, so that internal state related to
     // rendering that is potentially modified by multiple threads is guaranteed thread-safe.
     mutable std::mutex mRenderingMutex;
-    std::shared_ptr<AutoBackendTexture::LocalRef> mUnprotectedTextures[kMaxSurfaces];
+    mutable std::shared_ptr<AutoBackendTexture::LocalRef> mUnprotectedTextures[kMaxSurfaces];
+    mutable std::shared_ptr<AutoBackendTexture::LocalRef> mUnprotectedAuxTexture;
     std::shared_ptr<AutoBackendTexture::LocalRef> mProtectedTextures[kMaxSurfaces];
     ui::Size mUnprotectedDisplaySize;
     ui::Size mProtectedDisplaySize;
 
     // Lazily preallocated ceil-halved L1..L4 surfaces (0.5x..0.0625x) for Graphite/protected Kaca.
     mutable std::shared_ptr<AutoBackendTexture::LocalRef> mKacaUnprotectedTextures[kMaxSurfaces];
+    mutable std::shared_ptr<AutoBackendTexture::LocalRef> mKacaUnprotectedAuxTexture;
     mutable std::shared_ptr<AutoBackendTexture::LocalRef> mKacaProtectedTextures[kMaxSurfaces];
     mutable ui::Size mKacaUnprotectedDisplaySize;
     mutable ui::Size mKacaProtectedDisplaySize;
+
+    // Stage 2 re-vk Rust-planned direct Vulkan 1.3 Dual-Kawase blur executor (unprotected Ganesh).
+    mutable std::unique_ptr<VkKawaseBlur> mVkBlur;
 
     sk_sp<SkImage> generateKacaTemporaryImage(SkiaGpuContext* context,
                                               const DisplaySettings& display,
@@ -107,6 +141,10 @@ private:
                                               const YasKacaConfig& cfg) const;
 
     void ensureKacaPreallocatedLocked(SkiaGpuContext* context, ui::Size size) const
+            REQUIRES(mRenderingMutex);
+
+    std::shared_ptr<AutoBackendTexture::LocalRef> allocAuxTextureLocked(
+            SkiaGpuContext* context, int32_t w, int32_t h, const char* name) const
             REQUIRES(mRenderingMutex);
 
     void kacaPassInto(const sk_sp<SkSurface>& drawSurface, sk_sp<SkShader> input,

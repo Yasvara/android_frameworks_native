@@ -58,6 +58,8 @@
 #include <common/ThreadStateCrashLogger.h>
 #include <common/trace.h>
 #include <ftl/small_map.h>
+#include <pantau_tap.h>
+#include <utils/Timers.h>
 #include <ftl/small_vector.h>
 #include <gui/FenceMonitor.h>
 #include <include/gpu/ganesh/GrBackendSemaphore.h>
@@ -67,6 +69,8 @@
 #include <include/private/SkHdrMetadata.h>
 #include <pthread.h>
 #include <src/core/SkTraceEventCommon.h>
+#include <cutils/properties.h>
+#include <sys/system_properties.h>
 #include <sync/sync.h>
 #include <ui/BlurRegion.h>
 #include <ui/DebugUtils.h>
@@ -325,12 +329,65 @@ void SkiaRenderEngine::setEnableTracing(bool tracingEnabled) {
     SkAndroidFrameworkTraceUtil::setEnableTracing(tracingEnabled);
 }
 
+namespace {
+// Lock-free cached live toggle for SPEC-0059 Kaca-RT static-backdrop blur cache (1 = on, 0 = off).
+inline bool isKacaRtBackdropCacheEnabled() {
+    thread_local uint32_t tlSerial = UINT32_MAX;
+    thread_local bool tlEnabled = true;
+    const uint32_t curSerial = __system_property_area_serial();
+    if (curSerial != tlSerial) {
+        tlEnabled = property_get_bool("debug.yasvara.kaca_rt", true);
+        tlSerial = curSerial;
+    }
+    return tlEnabled;
+}
+
+inline uint32_t hashMat4Fast(const mat4& m) {
+    uint32_t h = 2166136261u;
+    const float* p = &m[0][0];
+    for (int i = 0; i < 16; ++i) {
+        uint32_t bits = 0;
+        const float v = (p[i] == 0.0f) ? 0.0f : p[i];
+        memcpy(&bits, &v, sizeof(bits));
+        h = (h ^ bits) * 16777619u;
+    }
+    return h;
+}
+
+inline uint32_t hashKacaConfigAndDisplay(const DisplaySettings& display) {
+    const YasKacaConfig cfg = BlurFilter::getLiveKacaConfig();
+    uint32_t h = 2166136261u;
+    auto mix = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
+    mix(cfg.backdrop_archetype);
+    mix(cfg.surface_archetype);
+    mix(cfg.flags);
+    mix(cfg.gpu_tier);
+    mix(static_cast<uint32_t>(display.physicalDisplay.width()));
+    mix(static_cast<uint32_t>(display.physicalDisplay.height()));
+    mix(display.orientation);
+    mix(hashMat4Fast(display.colorTransform));
+    if (cfg.backdrop_archetype == YAS_KACA_CUSTOM || cfg.surface_archetype == YAS_KACA_CUSTOM) {
+        uint32_t b = 0;
+        memcpy(&b, &cfg.custom_radius_scale, 4); mix(b);
+        memcpy(&b, &cfg.custom_vibrancy, 4); mix(b);
+        memcpy(&b, &cfg.custom_dispersion, 4); mix(b);
+        memcpy(&b, &cfg.custom_rim_intensity, 4); mix(b);
+        memcpy(&b, &cfg.custom_luma_ceiling, 4); mix(b);
+        memcpy(&b, &cfg.custom_tint_alpha, 4); mix(b);
+        memcpy(&b, &cfg.custom_squircle_n, 4); mix(b);
+        memcpy(&b, &cfg.custom_bevel_scale, 4); mix(b);
+    }
+    return h;
+}
+} // namespace
+
 SkiaRenderEngine::SkiaRenderEngine(Threaded threaded, PixelFormat pixelFormat,
                                    BlurAlgorithm blurAlgorithm)
       : RenderEngine(threaded),
         mRuntimeEffectManager(RuntimeEffectManager(blurAlgorithm)),
         mBoxShadowUtils(mRuntimeEffectManager),
         mDefaultPixelFormat(pixelFormat) {
+    yasvara_backdrop_cache_init(&mBackdropBlurCacheState);
     // Note: do not introduce further switching on flags here, or within individual blur filters.
     // BlurAlgorithm should be the only determining factor.
     switch (blurAlgorithm) {
@@ -366,6 +423,8 @@ SkiaRenderEngine::~SkiaRenderEngine() { }
 void SkiaRenderEngine::finishRenderingAndAbandonContexts() {
     std::lock_guard<std::mutex> lock(mRenderingMutex);
 
+    mCachedBackdropBlurImage.reset();
+    yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
     if (mBlurFilter) {
         delete mBlurFilter;
     }
@@ -397,6 +456,8 @@ void SkiaRenderEngine::useProtectedContext(bool useProtectedContext) {
     if (useProtectedContextImpl(
             useProtectedContext ? GrProtected::kYes : GrProtected::kNo)) {
         mInProtectedContext = useProtectedContext;
+        mCachedBackdropBlurImage.reset();
+        yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
         SFTRACE_INT("RE inProtectedContext", mInProtectedContext);
         // given that we are sharing the same thread between two contexts we need to
         // make sure that the thread state is reset when switching between the two.
@@ -1051,10 +1112,167 @@ void SkiaRenderEngine::drawLayersInternal(
     canvas->clear(SK_ColorTRANSPARENT);
     initCanvas(canvas, display);
 
+    // SPEC-0047 M5 (Pantau/Jejak Blur X-Ray): 1 relaxed atomic load (< 2 ns) when disarmed.
+    const bool tapBlurArmed = pantau_tap_blur_armed();
+    const nsecs_t tapBlurStartNs = tapBlurArmed ? systemTime(SYSTEM_TIME_MONOTONIC) : 0;
+    nsecs_t tapBlurPassNs = 0;
+    uint8_t tapBlurLayerCount = 0;
+    uint16_t tapMaxBlurRadius = 0;
+    int32_t tapInvalidatorId = 0;
+
+    // SPEC-0059 Stage 1 (Kaca-RT): 1-call Rust static-backdrop blur cache & covered backdrop skip.
+    constexpr size_t kMaxBackdropDigestLayers = 32;
+    size_t primaryBlurLayerIdx = layers.size();
+    size_t startLayerIdx = 0;
+    bool primaryBlurCacheHit = false;
+    bool primaryBlurCanCache = false;
+    if (mBlurFilter && !mInProtectedContext && isKacaRtBackdropCacheEnabled() &&
+        !mCapture->isCaptureRunning()) {
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (layers[i].backgroundBlurRadius > 0 &&
+                layerSamplesBehind(layers[i], ctModifiesAlpha)) {
+                primaryBlurLayerIdx = i;
+                break;
+            }
+        }
+        if (primaryBlurLayerIdx < layers.size() &&
+            primaryBlurLayerIdx <= kMaxBackdropDigestLayers) {
+            const auto& blurLayer = layers[primaryBlurLayerIdx];
+            SkMatrix blurLayerTotalMatrix = canvas->getTotalMatrix();
+            blurLayerTotalMatrix.preConcat(
+                    getSkM44(blurLayer.geometry.positionTransform).asM33());
+            const auto [blurBounds, blurClip] =
+                    getBoundsAndClip(blurLayer.geometry.boundaries,
+                                     blurLayer.geometry.roundedCornersCrop,
+                                     blurLayer.geometry.roundedCornersRadii);
+            SkRect preBlurRect = blurLayerTotalMatrix.mapRect(blurBounds.rect());
+            const SkRect deviceClip = SkRect::Make(canvas->getDeviceClipBounds());
+            preBlurRect.intersect(deviceClip);
+
+            if (preBlurRect.width() > 0 && preBlurRect.height() > 0) {
+                YasBackdropLayerDigest digests[kMaxBackdropDigestLayers];
+                for (size_t i = 0; i < primaryBlurLayerIdx; ++i) {
+                    const auto& l = layers[i];
+                    YasBackdropLayerDigest& d = digests[i];
+                    const bool hasBuf = l.source.buffer.buffer != nullptr;
+                    d.buffer_id = hasBuf ? l.source.buffer.buffer->getId() : 0;
+                    if (hasBuf) {
+                        const uint64_t fenceTag =
+                                l.source.buffer.fence != nullptr
+                                        ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+                                                  l.source.buffer.fence.get()))
+                                        : 0ULL;
+                        d.content_tag = l.source.buffer.frameNumber != 0
+                                                ? l.source.buffer.frameNumber
+                                                : fenceTag;
+                    } else {
+                        uint32_t r = 0, g = 0, b = 0;
+                        float fr = static_cast<float>(l.source.solidColor.r);
+                        float fg = static_cast<float>(l.source.solidColor.g);
+                        float fb = static_cast<float>(l.source.solidColor.b);
+                        memcpy(&r, &fr, 4);
+                        memcpy(&g, &fg, 4);
+                        memcpy(&b, &fb, 4);
+                        d.content_tag = (static_cast<uint64_t>(r) << 32) ^
+                                        (static_cast<uint64_t>(g) << 16) ^
+                                        static_cast<uint64_t>(b);
+                    }
+                    d.bounds_l = l.geometry.boundaries.left;
+                    d.bounds_t = l.geometry.boundaries.top;
+                    d.bounds_r = l.geometry.boundaries.right;
+                    d.bounds_b = l.geometry.boundaries.bottom;
+                    d.alpha = static_cast<float>(l.alpha);
+                    d.dataspace = static_cast<uint32_t>(l.sourceDataspace);
+                    uint32_t flags = (l.colorTransform != mat4()) ? 1u : 0u;
+                    if (hasBuf &&
+                        (l.source.buffer.buffer->getUsage() & GRALLOC_USAGE_PROTECTED)) {
+                        flags |= 2u;
+                    }
+                    if (l.stretchEffect.hasEffect() || l.edgeExtensionEffect.hasEffect() ||
+                        l.postProcessEffect != nullptr || l.backgroundBlurRadius > 0 ||
+                        !l.blurRegions.empty()) {
+                        // Force regenerate if a lower layer has dynamic shaders or nested blur.
+                        flags |= 2u;
+                    }
+                    d.flags = flags;
+                    d.transform_hash = hashMat4Fast(l.geometry.positionTransform) ^
+                                       (hasBuf ? hashMat4Fast(l.source.buffer.textureTransform)
+                                               : 0u);
+                }
+
+                SkIRect roundedPreBlur;
+                preBlurRect.roundIn(&roundedPreBlur);
+                YasBackdropQuery query{};
+                query.blur_radius = static_cast<uint32_t>(blurLayer.backgroundBlurRadius);
+                query.kaca_cfg_hash = hashKacaConfigAndDisplay(display);
+                query.blur_rect_l = roundedPreBlur.fLeft;
+                query.blur_rect_t = roundedPreBlur.fTop;
+                query.blur_rect_r = roundedPreBlur.fRight;
+                query.blur_rect_b = roundedPreBlur.fBottom;
+                query.output_dataspace = static_cast<uint32_t>(display.outputDataspace);
+                query.enabled = 1u;
+
+                YasBlurCacheDecision decision{};
+                yasvara_backdrop_cache_plan(&mBackdropBlurCacheState, &query, digests,
+                                            primaryBlurLayerIdx, &decision);
+                primaryBlurCanCache = (decision.fingerprint != 0);
+                if (CC_UNLIKELY(tapBlurArmed)) {
+                    static thread_local uint64_t tlPrevTags[kMaxBackdropDigestLayers] = {};
+                    static thread_local uint64_t tlPrevBufs[kMaxBackdropDigestLayers] = {};
+                    static thread_local size_t tlPrevCount = 0;
+                    if (decision.action != YAS_BLUR_ACTION_REUSE) {
+                        if (tlPrevCount == primaryBlurLayerIdx) {
+                            for (size_t i = 0; i < primaryBlurLayerIdx; ++i) {
+                                if (digests[i].content_tag != tlPrevTags[i] ||
+                                    digests[i].buffer_id != tlPrevBufs[i]) {
+                                    // Hash layer name/index so Jejak identifies the exact invalidator.
+                                    const auto& nl = layers[i].name;
+                                    tapInvalidatorId = static_cast<int32_t>(
+                                            nl.empty()
+                                                    ? static_cast<uint64_t>(i + 1)
+                                                    : (pantau_tap_fnv1a64(
+                                                               reinterpret_cast<const uint8_t*>(
+                                                                       nl.data()),
+                                                               nl.size()) &
+                                                       0x7FFFFFFFull));
+                                    break;
+                                }
+                            }
+                        } else {
+                            tapInvalidatorId = -static_cast<int32_t>(primaryBlurLayerIdx + 1);
+                        }
+                    }
+                    tlPrevCount = primaryBlurLayerIdx;
+                    for (size_t i = 0; i < primaryBlurLayerIdx; ++i) {
+                        tlPrevTags[i] = digests[i].content_tag;
+                        tlPrevBufs[i] = digests[i].buffer_id;
+                    }
+                }
+                if (decision.action == YAS_BLUR_ACTION_REUSE &&
+                    mCachedBackdropBlurImage != nullptr) {
+                    primaryBlurCacheHit = true;
+                    // If the primary blur layer is an opaque full-screen rect that doesn't need
+                    // a sharp backdrop snapshot, BlurFilter::drawBlurRegion uses SkBlendMode::kSrc
+                    // to overwrite 100% of dstSurface — safely skip drawing covered layers below!
+                    const bool needsBehindPost = blurLayer.postProcessEffect != nullptr &&
+                                                 blurLayer.postProcessTarget ==
+                                                         LayerSettings::SampleTarget::Behind;
+                    if (blurCompositionLayer == nullptr && !needsBehindPost &&
+                        blurClip.isEmpty() && blurBounds.isRect() &&
+                        preBlurRect.contains(deviceClip) && primaryBlurLayerIdx > 0) {
+                        startLayerIdx = primaryBlurLayerIdx;
+                        mBackdropSkipDrawFrames++;
+                    }
+                }
+            }
+        }
+    }
+
     if (kPrintLayerSettings) {
         logSettings(display);
     }
-    for (const auto& layer : layers) {
+    for (size_t layerIdx = startLayerIdx; layerIdx < layers.size(); ++layerIdx) {
+        const auto& layer = layers[layerIdx];
         SFTRACE_FORMAT("DrawLayer: %s", layer.name.c_str());
 
         if (kPrintLayerSettings) {
@@ -1176,13 +1394,43 @@ void SkiaRenderEngine::drawLayersInternal(
                 sk_sp<SkImage> temporaryBlurredImage = nullptr; // Might be reused by blur regions.
                 if (layer.backgroundBlurRadius > 0) {
                     SFTRACE_NAME("BackgroundBlur");
+                    if (CC_UNLIKELY(tapBlurArmed)) {
+                        tapBlurLayerCount++;
+                        if (layer.backgroundBlurRadius > tapMaxBlurRadius) {
+                            tapMaxBlurRadius = static_cast<uint16_t>(
+                                    std::min(layer.backgroundBlurRadius, 65535));
+                        }
+                    }
                     // Result is only valid until the next call to generateTemporaryImage (for a
                     // given BlurFilter). Safe to invalidate after all desired drawBlurRegion
                     // invocations have been made for a particular blurred SkImage.
-                    temporaryBlurredImage =
-                            mBlurFilter->generateTemporaryImage(context, display,
-                                                                layer.backgroundBlurRadius,
-                                                                blurInput, blurRect);
+                    if (layerIdx == primaryBlurLayerIdx && primaryBlurCacheHit &&
+                        mCachedBackdropBlurImage != nullptr) {
+                        SFTRACE_NAME("YasvaraKacaRtBlurReuse");
+                        temporaryBlurredImage = mCachedBackdropBlurImage;
+                    } else {
+                        if (layerIdx != primaryBlurLayerIdx &&
+                            mCachedBackdropBlurImage != nullptr &&
+                            !mBlurFilter->preservePrimaryOutputForSecondaryPass(context, display)) {
+                            mCachedBackdropBlurImage.reset();
+                            yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
+                        }
+                        const nsecs_t bp0 = tapBlurArmed ? systemTime(SYSTEM_TIME_MONOTONIC) : 0;
+                        temporaryBlurredImage =
+                                mBlurFilter->generateTemporaryImage(context, display,
+                                                                    layer.backgroundBlurRadius,
+                                                                    blurInput, blurRect);
+                        if (CC_UNLIKELY(tapBlurArmed)) {
+                            tapBlurPassNs += systemTime(SYSTEM_TIME_MONOTONIC) - bp0;
+                        }
+                        if (layerIdx == primaryBlurLayerIdx && primaryBlurCanCache) {
+                            mCachedBackdropBlurImage = temporaryBlurredImage;
+                            mBlurFilter->markPrimaryOutputCached();
+                        } else if (layerIdx == primaryBlurLayerIdx) {
+                            mCachedBackdropBlurImage.reset();
+                            yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
+                        }
+                    }
 
                     mBlurFilter->drawBlurRegion(canvas, bounds, layer.backgroundBlurRadius,
                                                 layer.backgroundBlurScale, 1.0f, blurRect,
@@ -1226,7 +1474,7 @@ void SkiaRenderEngine::drawLayersInternal(
                     // GPU spikes while locking every surface's blur 1:1 to the shade backdrop!
                     if (temporaryBlurredImage != nullptr) {
                         const bool kacaActive = mBlurFilter->isKacaPyramidActive();
-                        std::vector<uint32_t> reusedRadii;
+                        ftl::SmallVector<uint32_t, 4> reusedRadii;
                         for (const auto& [radius, regions] : regionsPerRadius) {
                             if (radius == static_cast<uint32_t>(layer.backgroundBlurRadius) ||
                                 kacaActive) {
@@ -1247,6 +1495,12 @@ void SkiaRenderEngine::drawLayersInternal(
                     for (const auto& [radius, regions] : regionsPerRadius) {
                         {
                             SFTRACE_NAME("BlurRegion");
+                            if (mCachedBackdropBlurImage != nullptr &&
+                                !mBlurFilter->preservePrimaryOutputForSecondaryPass(context,
+                                                                                    display)) {
+                                mCachedBackdropBlurImage.reset();
+                                yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
+                            }
                             temporaryBlurredImage =
                                     mBlurFilter->generateTemporaryImage(context, display, radius,
                                                                         blurInput, blurRect);
@@ -1714,6 +1968,21 @@ void SkiaRenderEngine::drawLayersInternal(
     LOG_THREAD_STATE_AND_CRASH_IF(activeSurface != dstSurface);
 
     auto drawFence = sp<Fence>::make(flushAndSubmit(context, dstSurface));
+    if (CC_UNLIKELY(tapBlurArmed)) {
+        const nsecs_t tapEndNs = systemTime(SYSTEM_TIME_MONOTONIC);
+        PantauBlurRec rec{};
+        rec.present_ns = tapEndNs;
+        rec.re_cpu_us = static_cast<uint32_t>(
+                std::max<nsecs_t>(0, (tapEndNs - tapBlurStartNs) / 1000));
+        rec.blur_pass_gpu_us = static_cast<uint32_t>(std::max<nsecs_t>(0, tapBlurPassNs / 1000));
+        rec.invalidator_layer_id = tapInvalidatorId;
+        rec.max_radius = tapMaxBlurRadius;
+        rec.blur_layers = tapBlurLayerCount;
+        rec.filter_kind = tapBlurLayerCount > 0 ? 1u : 0u;
+        rec.cache_hit = primaryBlurCacheHit ? 1u : 0u;
+        rec.client_layers = static_cast<uint8_t>(std::min<size_t>(layers.size(), 255));
+        pantau_tap_blur_push(PANTAU_TAP_MODE_ALL, &rec);
+    }
     trace(drawFence);
     FenceTimePtr fenceTime = FenceTime::makeValid(drawFence);
     for (const auto& layer : layers) {
@@ -1860,6 +2129,8 @@ void SkiaRenderEngine::onActiveDisplaySizeChanged(ui::Size size) {
             mBlurFilter != nullptr &&
             !mBlurFilter->areBuffersPreallocated(getActiveContext(), size);
     if (shouldPreallocateBlurBuffers) {
+        mCachedBackdropBlurImage.reset();
+        yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
         mBlurFilter->preallocateBuffers(getActiveContext(), size);
     }
 
@@ -1970,6 +2241,17 @@ void SkiaRenderEngine::dump(std::string& result) {
         for (const auto& [id, refCounts] : mGraphicBufferExternalRefs) {
             StringAppendF(&result, "- 0x%" PRIx64 " - %d refs \n", id, refCounts);
         }
+        const uint64_t totalBackdropLookups =
+                mBackdropBlurCacheState.hits + mBackdropBlurCacheState.misses;
+        const double hitPct = totalBackdropLookups > 0
+                ? (100.0 * static_cast<double>(mBackdropBlurCacheState.hits) /
+                   static_cast<double>(totalBackdropLookups))
+                : 0.0;
+        StringAppendF(&result,
+                      "Yasvara Kaca-RT backdrop blur cache: hits=%" PRIu64 " misses=%" PRIu64
+                      " (%.1f%%) skipped_backdrop_draws=%" PRIu64 "\n",
+                      mBackdropBlurCacheState.hits, mBackdropBlurCacheState.misses, hitPct,
+                      mBackdropSkipDrawFrames);
         StringAppendF(&result, "RenderEngine AHB/BackendTexture cache size: %zu\n",
                       mTextureCache.size());
         StringAppendF(&result, "Dumping buffer ids...\n");
