@@ -88,12 +88,12 @@ nsecs_t VSyncPredictor::idealPeriod() const {
     return mDisplayModePtr->getVsyncRate().getPeriodNsecs();
 }
 
-bool VSyncPredictor::validate(nsecs_t timestamp) const {
+VSyncPredictor::ValidationResult VSyncPredictor::validate(nsecs_t timestamp) const {
     SFTRACE_CALL();
     if (mLastTimestampIndex < 0 || mTimestamps.empty() ||
         getSampleSizeAndOldestVsync(timestamp).first == 0) {
         SFTRACE_INSTANT("timestamp valid (first)");
-        return true;
+        return ValidationResult::kAccepted;
     }
 
     const auto aValidTimestamp = mTimestamps[mLastTimestampIndex];
@@ -106,7 +106,7 @@ bool VSyncPredictor::validate(nsecs_t timestamp) const {
                                (mClock->now() - aValidTimestamp) / 1e6f,
                                (mClock->now() - timestamp) / 1e6f,
                                idealPeriod() / 1e6f, percent);
-        return false;
+        return ValidationResult::kRejected;
     }
 
     const auto iter =
@@ -124,9 +124,9 @@ bool VSyncPredictor::validate(nsecs_t timestamp) const {
     if (distancePercent < kOutlierTolerancePercent) {
         // duplicate timestamp
         SFTRACE_FORMAT_INSTANT("duplicate timestamp");
-        return false;
+        return ValidationResult::kDuplicate;
     }
-    return true;
+    return ValidationResult::kAccepted;
 }
 
 nsecs_t VSyncPredictor::currentPeriod() const {
@@ -148,7 +148,16 @@ bool VSyncPredictor::addVsyncTimestamp(nsecs_t timestamp) {
 
     std::lock_guard lock(mMutex);
 
-    if (!validate(timestamp)) {
+    const auto validationResult = validate(timestamp);
+    if (validationResult != ValidationResult::kAccepted) {
+        // A duplicate of a sample already in a trained ring is the same pulse seen
+        // twice (HW vsync and the present fence). Leave the ring unchanged and report
+        // success so VSyncReactor does not re-enable HW vsync. Fewer than the minimum
+        // samples still takes the learning reset below.
+        if (validationResult == ValidationResult::kDuplicate &&
+            mTimestamps.size() >= kMinimumSamplesForPrediction) {
+            return true;
+        }
         // VSR could elect to ignore the incongruent timestamp or resetModel(). If ts is ignored,
         // don't insert this ts into mTimestamps ringbuffer. If we are still
         // in the learning phase we should just clear all timestamps and start

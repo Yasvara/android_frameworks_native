@@ -147,7 +147,12 @@ private:
     inline void traceInt64(const char* name, int64_t value) const;
 
     size_t next(size_t i) const REQUIRES(mMutex);
-    bool validate(nsecs_t timestamp) const REQUIRES(mMutex);
+    enum class ValidationResult {
+        kAccepted,
+        kDuplicate,
+        kRejected,
+    };
+    ValidationResult validate(nsecs_t timestamp) const REQUIRES(mMutex);
     Model getVSyncPredictionModelLocked() const REQUIRES(mMutex);
     ModelAccuracy getModelAccuracyLocked(nsecs_t knownVsync) const REQUIRES(mMutex);
     HwVsyncStability calculateVsyncStability(nsecs_t timestamp) const REQUIRES(mMutex);
