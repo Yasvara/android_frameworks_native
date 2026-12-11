@@ -275,7 +275,28 @@ void OutputLayer::setHwcLayer(std::shared_ptr<HWC2::Layer> hwcLayer) {
     }
 }
 
-Rect OutputLayer::calculateInitialCrop() const {
+namespace {
+inline float snapNearInt(float v) {
+    const float r = std::round(v);
+    return (std::fabs(v - r) < 1e-4f) ? r : v;
+}
+
+inline FloatRect transformFloatRect(const FloatRect& r, uint32_t xform, float width, float height) {
+    FloatRect result = r;
+    if (xform & HAL_TRANSFORM_FLIP_H) {
+        result = FloatRect(width - result.right, result.top, width - result.left, result.bottom);
+    }
+    if (xform & HAL_TRANSFORM_FLIP_V) {
+        result = FloatRect(result.left, height - result.bottom, result.right, height - result.top);
+    }
+    if (xform & HAL_TRANSFORM_ROT_90) {
+        result = FloatRect(height - result.bottom, result.left, height - result.top, result.right);
+    }
+    return result;
+}
+} // namespace
+
+FloatRect OutputLayer::calculateInitialCrop() const {
     const auto& layerState = *getLayerFE().getCompositionState();
 
     // apply the projection's clipping to the window crop in
@@ -296,16 +317,17 @@ Rect OutputLayer::calculateInitialCrop() const {
     // Back to layer space to work with the content crop.
     activeCropFloat = inverseLayerTransform.transform(activeCropFloat);
 
-    // This needs to be here as transform.transform(Rect) computes the
-    // transformed rect and then takes the bounding box of the result before
-    // returning. This means
-    // transform.inverse().transform(transform.transform(Rect)) != Rect
-    // in which case we need to make sure the final rect is clipped to the
-    // display bounds.
-    Rect activeCrop{activeCropFloat};
-    if (!activeCrop.intersect(layerState.geomBufferSize, &activeCrop)) {
-        activeCrop.clear();
+    // Preserve floating-point sub-pixel crop accuracy so DEVICE (HWC/QSEED3) matches
+    // CLIENT (RenderEngine) without a +/-0.5px jump on composition transitions.
+    // Snap tiny inverse-transform epsilon noise back to exact integers so 1:1 layers stay integral.
+    FloatRect activeCrop = activeCropFloat.intersect(layerState.geomBufferSize.toFloatRect());
+    if (activeCrop.isEmpty()) {
+        return {};
     }
+    activeCrop.left = snapNearInt(activeCrop.left);
+    activeCrop.top = snapNearInt(activeCrop.top);
+    activeCrop.right = snapNearInt(activeCrop.right);
+    activeCrop.bottom = snapNearInt(activeCrop.bottom);
     return activeCrop;
 }
 
@@ -321,7 +343,7 @@ FloatRect OutputLayer::calculateOutputSourceCrop(uint32_t internalDisplayRotatio
     FloatRect crop = layerState.geomContentCrop.toFloatRect();
 
     // In addition there is a WM-specified crop we pull from our drawing state.
-    Rect activeCrop = calculateInitialCrop();
+    FloatRect activeCrop = calculateInitialCrop();
     const Rect& bufferSize = layerState.geomBufferSize;
 
     int winWidth = bufferSize.getWidth();
@@ -365,8 +387,9 @@ FloatRect OutputLayer::calculateOutputSourceCrop(uint32_t internalDisplayRotatio
         }
         std::swap(winWidth, winHeight);
     }
-    const Rect winCrop =
-            activeCrop.transform(invTransform, bufferSize.getWidth(), bufferSize.getHeight());
+    const FloatRect winCrop =
+            transformFloatRect(activeCrop, invTransform, static_cast<float>(bufferSize.getWidth()),
+                               static_cast<float>(bufferSize.getHeight()));
 
     // below, crop is intersected with winCrop expressed in crop's coordinate space
     const float xScale = crop.getWidth() / float(winWidth);

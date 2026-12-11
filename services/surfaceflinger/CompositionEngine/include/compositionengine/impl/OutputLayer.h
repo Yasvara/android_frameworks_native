@@ -96,7 +96,7 @@ protected:
     virtual void dumpState(std::string&) const = 0;
 
 private:
-    Rect calculateInitialCrop() const;
+    FloatRect calculateInitialCrop() const;
     void writeOutputDependentGeometryStateToHWC(
             HWC2::Layer*, aidl::android::hardware::graphics::composer3::Composition, uint32_t z);
     void writeOutputIndependentGeometryStateToHWC(HWC2::Layer*, const LayerFECompositionState&,

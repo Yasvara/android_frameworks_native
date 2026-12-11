@@ -327,7 +327,9 @@ void LayerFE::prepareBufferStateClientComposition(
         memcpy(textureMatrix, texTransform.asArray(), sizeof(textureMatrix));
     }
 
-    const Rect win{layerSettings.geometry.boundaries};
+    // Preserve floating-point boundaries so CLIENT (RenderEngine) textureTransform matches
+    // DEVICE (HWC/QSEED3) sub-pixel sourceCrop without +/-0.5px integer rounding drift.
+    const FloatRect& win = layerSettings.geometry.boundaries;
     float bufferWidth = static_cast<float>(mSnapshot->bufferSize.getWidth());
     float bufferHeight = static_cast<float>(mSnapshot->bufferSize.getHeight());
 
@@ -335,14 +337,14 @@ void LayerFE::prepareBufferStateClientComposition(
     // been set and there is no parent layer bounds. In that case, the scale is meaningless so
     // ignore them.
     if (!mSnapshot->bufferSize.isValid()) {
-        bufferWidth = float(win.right) - float(win.left);
-        bufferHeight = float(win.bottom) - float(win.top);
+        bufferWidth = win.right - win.left;
+        bufferHeight = win.bottom - win.top;
     }
 
-    const float scaleHeight = (float(win.bottom) - float(win.top)) / bufferHeight;
-    const float scaleWidth = (float(win.right) - float(win.left)) / bufferWidth;
-    const float translateY = float(win.top) / bufferHeight;
-    const float translateX = float(win.left) / bufferWidth;
+    const float scaleHeight = (win.bottom - win.top) / bufferHeight;
+    const float scaleWidth = (win.right - win.left) / bufferWidth;
+    const float translateY = win.top / bufferHeight;
+    const float translateX = win.left / bufferWidth;
 
     // Flip y-coordinates because GLConsumer expects OpenGL convention.
     mat4 tr = mat4::translate(vec4(.5f, .5f, 0.f, 1.f)) * mat4::scale(vec4(1.f, -1.f, 1.f, 1.f)) *
