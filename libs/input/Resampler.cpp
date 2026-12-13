@@ -55,13 +55,13 @@ bool debugResampling() {
 
 using std::chrono::nanoseconds;
 
-constexpr std::chrono::milliseconds RESAMPLE_LATENCY{5};
+constexpr std::chrono::microseconds RESAMPLE_LATENCY{2000};
 
-constexpr std::chrono::milliseconds RESAMPLE_MIN_DELTA{2};
+constexpr std::chrono::microseconds RESAMPLE_MIN_DELTA{500};
 
 constexpr std::chrono::milliseconds RESAMPLE_MAX_DELTA{20};
 
-constexpr std::chrono::milliseconds RESAMPLE_MAX_PREDICTION{8};
+constexpr std::chrono::milliseconds RESAMPLE_MAX_PREDICTION{4};
 
 bool canResampleTool(ToolType toolType) {
     return toolType == ToolType::FINGER || toolType == ToolType::MOUSE ||
