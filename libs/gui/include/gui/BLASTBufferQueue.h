@@ -115,7 +115,7 @@ public:
     void qtiSetUndequeuedBufferCount(int count) {
 // QTI_END: 2023-02-15: Display: perf: recover the pre-rendering feature in the U
 // QTI_BEGIN: 2023-04-24: Performance: gui: Fix for thread safety
-        mQtiNumUndequeued = count;
+        mQtiNumUndequeued.store(count, std::memory_order_relaxed);
 // QTI_END: 2023-04-24: Performance: gui: Fix for thread safety
 // QTI_BEGIN: 2023-02-15: Display: perf: recover the pre-rendering feature in the U
     }
@@ -123,7 +123,7 @@ public:
     int qtiGetUndequeuedBufferCount() const {
 // QTI_END: 2023-02-15: Display: perf: recover the pre-rendering feature in the U
 // QTI_BEGIN: 2023-04-24: Performance: gui: Fix for thread safety
-        return mQtiNumUndequeued;
+        return mQtiNumUndequeued.load(std::memory_order_relaxed);
 // QTI_END: 2023-04-24: Performance: gui: Fix for thread safety
 // QTI_BEGIN: 2023-02-15: Display: perf: recover the pre-rendering feature in the U
     }
@@ -133,6 +133,7 @@ public:
     void onDisconnect() override;
     void onFrameDequeued(const uint64_t) override;
     void onFrameCancelled(const uint64_t) override;
+    void onFrameDetached(const uint64_t) override;
 
     TransactionCompletedCallbackTakesContext makeTransactionCommittedCallbackThunk();
     void transactionCommittedCallback(nsecs_t latchTime, const sp<Fence>& presentFence,
@@ -249,7 +250,7 @@ private:
     // the max to be acquired
     int32_t mMaxAcquiredBuffers GUARDED_BY(mMutex) = 1;
 // QTI_BEGIN: 2023-04-24: Performance: gui: Fix for thread safety
-    int mQtiNumUndequeued = 0;
+    std::atomic<int> mQtiNumUndequeued{0};
 // QTI_END: 2023-04-24: Performance: gui: Fix for thread safety
     int32_t mNumFrameAvailable GUARDED_BY(mMutex) = 0;
     int32_t mNumAcquired GUARDED_BY(mMutex) = 0;

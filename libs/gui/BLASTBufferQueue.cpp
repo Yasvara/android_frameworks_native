@@ -574,7 +574,9 @@ void BLASTBufferQueue::releaseBuffer(const ReleaseCallbackId& callbackId,
     }
     mNumAcquired--;
 // QTI_BEGIN: 2023-04-24: Performance: gui: Fix for thread safety
-    mQtiNumUndequeued++;
+    if (it->second.mQueuedBuffer) {
+        mQtiNumUndequeued.fetch_add(1, std::memory_order_relaxed);
+    }
 // QTI_END: 2023-04-24: Performance: gui: Fix for thread safety
     BBQ_TRACE("frame=%" PRIu64, callbackId.framenumber);
     BQA_LOGV("released %s", callbackId.to_string().c_str());
@@ -641,6 +643,10 @@ status_t BLASTBufferQueue::acquireNextBufferLocked(
     auto buffer = bufferItem.mGraphicBuffer;
 
     int32_t totalProcessed = 1 + static_cast<int32_t>(bufferItem.mCountOfDroppedBuffers);
+    if (bufferItem.mCountOfDroppedBuffers > 0) {
+        mQtiNumUndequeued.fetch_add(static_cast<int>(bufferItem.mCountOfDroppedBuffers),
+                                    std::memory_order_relaxed);
+    }
     if (mNumFrameAvailable >= totalProcessed) {
         mNumFrameAvailable -= totalProcessed;
     } else {
@@ -653,6 +659,9 @@ status_t BLASTBufferQueue::acquireNextBufferLocked(
 
     if (buffer == nullptr) {
         mBufferItemConsumer->releaseBuffer(bufferItem, Fence::NO_FENCE);
+        if (bufferItem.mQueuedBuffer) {
+            mQtiNumUndequeued.fetch_add(1, std::memory_order_relaxed);
+        }
         BQA_LOGE("Buffer was empty");
         return BAD_VALUE;
     }
@@ -662,7 +671,14 @@ status_t BLASTBufferQueue::acquireNextBufferLocked(
         BQA_LOGV("acquireNextBufferLocked skipping already acquired bufferId:%" PRIu64
                  " frameNumber:%" PRIu64,
                  buffer->getId(), bufferItem.mFrameNumber);
+        {
+            std::lock_guard _lock{mTimestampMutex};
+            mDequeueTimestamps.erase(buffer->getId());
+        }
         mBufferItemConsumer->releaseBuffer(bufferItem, Fence::NO_FENCE);
+        if (bufferItem.mQueuedBuffer) {
+            mQtiNumUndequeued.fetch_add(1, std::memory_order_relaxed);
+        }
         return acquireNextBufferLocked(transaction);
     }
 
@@ -671,7 +687,14 @@ status_t BLASTBufferQueue::acquireNextBufferLocked(
                  "buffer{size=%dx%d transform=%d}",
                  mSize.width, mSize.height, mRequestedSize.width, mRequestedSize.height,
                  buffer->getWidth(), buffer->getHeight(), bufferItem.mTransform);
+        {
+            std::lock_guard _lock{mTimestampMutex};
+            mDequeueTimestamps.erase(buffer->getId());
+        }
         mBufferItemConsumer->releaseBuffer(bufferItem, Fence::NO_FENCE);
+        if (bufferItem.mQueuedBuffer) {
+            mQtiNumUndequeued.fetch_add(1, std::memory_order_relaxed);
+        }
         return acquireNextBufferLocked(transaction);
     }
 
@@ -835,7 +858,16 @@ status_t BLASTBufferQueue::acquireAndReleaseBuffer() {
         mNumFrameAvailable = 0;
     }
 
+    if (bufferItem.mGraphicBuffer != nullptr) {
+        std::lock_guard _lock{mTimestampMutex};
+        mDequeueTimestamps.erase(bufferItem.mGraphicBuffer->getId());
+    }
     mBufferItemConsumer->releaseBuffer(bufferItem, bufferItem.mFence);
+    const int releasedCount = (bufferItem.mQueuedBuffer ? 1 : 0) +
+            static_cast<int>(bufferItem.mCountOfDroppedBuffers);
+    if (releasedCount > 0) {
+        mQtiNumUndequeued.fetch_add(releasedCount, std::memory_order_relaxed);
+    }
     return OK;
 }
 
@@ -851,6 +883,10 @@ void BLASTBufferQueue::onDisconnect() {
                      mNumFrameAvailable);
             break;
         }
+    }
+    if (mNumFrameAvailable == 0) {
+        std::lock_guard _lock{mTimestampMutex};
+        mDequeueTimestamps.clear();
     }
 
     mCallbackCV.notify_all();
@@ -951,20 +987,39 @@ void BLASTBufferQueue::onFrameAvailable(const BufferItem& item) {
 
 void BLASTBufferQueue::onFrameReplaced(const BufferItem& item) {
     ALOGV("[%s] onFrameReplaced framenumber=%" PRIu64, mName.c_str(), item.mFrameNumber);
-    // Do nothing since we are not storing unacquired buffer items locally.
+    mQtiNumUndequeued.fetch_add(1, std::memory_order_relaxed);
 }
 
 void BLASTBufferQueue::onFrameDequeued(const uint64_t bufferId) {
     std::lock_guard _lock{mTimestampMutex};
+    if (mDequeueTimestamps.size() >= kDequeueTimestampsMapSizeHint &&
+        mDequeueTimestamps.find(bufferId) == mDequeueTimestamps.end()) {
+        auto oldestIt = mDequeueTimestamps.begin();
+        for (auto it = oldestIt; ++it != mDequeueTimestamps.end();) {
+            if (it->second < oldestIt->second) {
+                oldestIt = it;
+            }
+        }
+        mDequeueTimestamps.erase(oldestIt);
+    }
     mDequeueTimestamps.emplace_or_replace(bufferId, systemTime());
 // QTI_BEGIN: 2023-04-24: Performance: gui: Fix for thread safety
-    mQtiNumUndequeued--;
+    mQtiNumUndequeued.fetch_sub(1, std::memory_order_relaxed);
 // QTI_END: 2023-04-24: Performance: gui: Fix for thread safety
 };
 
 void BLASTBufferQueue::onFrameCancelled(const uint64_t bufferId) {
     std::lock_guard _lock{mTimestampMutex};
-    mDequeueTimestamps.erase(bufferId);
+    if (mDequeueTimestamps.erase(bufferId)) {
+        mQtiNumUndequeued.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void BLASTBufferQueue::onFrameDetached(const uint64_t bufferId) {
+    std::lock_guard _lock{mTimestampMutex};
+    if (mDequeueTimestamps.erase(bufferId)) {
+        mQtiNumUndequeued.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 bool BLASTBufferQueue::syncNextTransaction(
