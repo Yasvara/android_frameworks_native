@@ -80,7 +80,7 @@ rust_test {
     enabled: false,
     arch: {
         x86_64: {
-            enabled: false,
+            enabled: true,
         },
     },
 }

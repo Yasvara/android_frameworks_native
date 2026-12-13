@@ -14,14 +14,6 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-/* Changes from Qualcomm Innovation Center are provided under the following license:
- *
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
- * SPDX-License-Identifier: BSD-3-Clause-Clear
- */
-
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
 #pragma once
 
 #include <ftl/optional.h>
@@ -47,9 +39,7 @@ namespace android::compositionengine::impl {
 // actually contain the final output state.
 class Output : public virtual compositionengine::Output {
 public:
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-    Output();
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
+    Output() = default;
     ~Output() override;
 
     // compositionengine::Output overrides
@@ -115,9 +105,9 @@ public:
     GpuCompositionResult prepareFrameAsync() override;
     void devOptRepaintFlash(const CompositionRefreshArgs&) override;
     void finishFrame(GpuCompositionResult&&) override;
-    std::optional<base::unique_fd> composeSurfaces(const Region&,
-                                                   std::shared_ptr<renderengine::ExternalTexture>,
-                                                   base::unique_fd&) override;
+    base::expected<base::unique_fd, status_t> composeSurfaces(const Region&,
+                                                             std::shared_ptr<renderengine::ExternalTexture>,
+                                                             base::unique_fd&) override;
     void presentFrameAndReleaseLayers(bool flushEvenWhenDisabled) override;
     void renderCachedSets(const CompositionRefreshArgs&) override;
     void cacheClientCompositionRequests(uint32_t) override;
@@ -167,7 +157,6 @@ protected:
     void setHintSessionGpuFence(std::unique_ptr<FenceTime>&& gpuFence) override;
     void setHintSessionRequiresRenderEngine(bool requiresRenderEngine) override;
     bool isPowerHintSessionEnabled() override;
-    bool isPowerHintSessionGpuReportingEnabled() override;
     bool hasPictureProcessing() const override;
     int32_t getMaxLayerPictureProfiles() const override;
     void applyPictureProfile() override;
@@ -212,13 +201,10 @@ private:
 
     bool mPredictCompositionStrategy = false;
     bool mOffloadPresent = false;
+    bool mRecomposeUnprotected = false;
 
     // Whether the content must be recomposed this frame.
     bool mMustRecompose = false;
-
-    // QTI_BEGIN
-    bool mQtiEnforceGpuComp = false;
-    // QTI_END
 };
 
 // This template factory function standardizes the implementation details of the

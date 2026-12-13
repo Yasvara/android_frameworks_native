@@ -27,10 +27,11 @@ Y(V0_SRGB__V0_SRGB__true__UNKNOWN__Shader,                  16)
 Y(0x188a0000__V0_SRGB__true__0x9010000__Shader,             17)
 X(BoxShadowEffect,                                          18)
 Y(BT2020_HLG__UNKNOWN__false__UNKNOWN__Shader,              19)
-X(KacaDualFilter_DownSampleEffect,                          20)
-X(KacaDualFilter_UpSampleEffect,                            21)
-X(KacaSurface_FrostEffect,                                  22)
-X(KacaSurface_LiquidGlassEffect,                            23)
+Y(BT2020_ITU_PQ__DISPLAY_P3__false__0x90a0000__Shader,      20)
+X(KacaDualFilter_DownSampleEffect,                          21)
+X(KacaDualFilter_UpSampleEffect,                            22)
+X(KacaSurface_FrostEffect,                                  23)
+X(KacaSurface_LiquidGlassEffect,                            24)
 
  // IMPORTANT: Do not change the order of existing effects in this list.
  //

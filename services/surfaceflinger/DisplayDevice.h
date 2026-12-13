@@ -14,14 +14,6 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2023-01-25: Display: sf: Add SF Binder calls for QTI Extensions
-/* Changes from Qualcomm Innovation Center are provided under the following license:
- *
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
- * SPDX-License-Identifier: BSD-3-Clause-Clear
- */
-
-// QTI_END: 2023-01-25: Display: sf: Add SF Binder calls for QTI Extensions
 #pragma once
 
 #include <memory>
@@ -35,6 +27,7 @@
 #include <common/LayerFilter.h>
 #include <compositionengine/Display.h>
 #include <compositionengine/DisplaySurface.h>
+#include <gui/ISurfaceComposer.h>
 #include <gui/LayerState.h>
 #include <gui/Surface.h>
 #include <math/mat4.h>
@@ -76,15 +69,6 @@ namespace display {
 class DisplaySnapshot;
 } // namespace display
 
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-namespace surfaceflingerextension {
-class QtiDisplaySurfaceExtensionIntf;
-} // namespace surfaceflingerextension
-namespace compositionengineextension {
-class QtiDisplayExtension;
-} // namespace compositionengineextension
-
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
 namespace gui {
 inline const char* to_string(ISurfaceComposer::OptimizationPolicy optimizationPolicy) {
     switch (optimizationPolicy) {
@@ -95,6 +79,7 @@ inline const char* to_string(ISurfaceComposer::OptimizationPolicy optimizationPo
     }
 }
 } // namespace gui
+
 class DisplayDevice : public RefBase {
 public:
     constexpr static float sDefaultMinLumiance = 0.0;
@@ -253,33 +238,23 @@ public:
     void updateHdrSdrRatioOverlayRatio(float currentHdrSdrRatio);
     bool isHdrSdrRatioOverlayEnabled() const { return mHdrSdrRatioOverlay != nullptr; }
 
-    Fps getAdjustedRefreshRate() const { return mAdjustedRefreshRate; }
-
     // Round the requested refresh rate to match a divisor of the pacesetter
     // display's refresh rate. Only supported for virtual displays.
-    void adjustRefreshRate(Fps pacesetterDisplayRefreshRate);
+    Fps adjustRefreshRate(Fps pacesetterDisplayRefreshRate) const;
+
+    Fps getRequestedRefreshRate() const { return mRequestedRefreshRate; }
 
     // release HWC resources (if any) for removable displays
     void disconnect();
 
     void dump(utils::Dumper&) const;
 
-// QTI_BEGIN: 2023-01-25: Display: sf: Add SF Binder calls for QTI Extensions
-    void qtiResetVsyncPeriod();
-    void qtiSetPowerModeOverrideConfig(bool supported);
-    bool qtiGetPowerModeOverrideConfig() const;
-
-// QTI_END: 2023-01-25: Display: sf: Add SF Binder calls for QTI Extensions
 private:
     const sp<SurfaceFlinger> mFlinger;
     HWComposer& mHwComposer;
     const wp<IBinder> mDisplayToken;
     const int32_t mSequenceId;
 
-// QTI_BEGIN: 2024-07-03: Display: sf: Align Display roi with fb scale
-    bool mUseFbScaling = false;
-
-// QTI_END: 2024-07-03: Display: sf: Align Display roi with fb scale
     const std::shared_ptr<compositionengine::Display> mCompositionDisplay;
 
     std::string mDisplayName;
@@ -305,10 +280,6 @@ private:
     // for virtual displays to match this requested refresh rate.
     const Fps mRequestedRefreshRate;
 
-    // Adjusted refresh rate, rounded to match a divisor of the pacesetter
-    // display's refresh rate. Only supported for virtual displays.
-    Fps mAdjustedRefreshRate = 0_Hz;
-
     std::vector<ui::Hdr> mOverrideHdrTypes;
 
     std::shared_ptr<scheduler::RefreshRateSelector> mRefreshRateSelector;
@@ -316,13 +287,6 @@ private:
     std::unique_ptr<HdrSdrRatioOverlay> mHdrSdrRatioOverlay;
     // This parameter is only used for hdr/sdr ratio overlay
     float mHdrSdrRatio = 1.0f;
-
-// QTI_BEGIN: 2023-01-25: Display: sf: Add SF Binder calls for QTI Extensions
-    mutable std::mutex mQtiModeLock;
-    mutable bool mQtiVsyncPeriodUpdated = true;
-    mutable nsecs_t mQtiVsyncPeriod = 0;
-    bool mQtiIsPowerModeOverride = false;
-// QTI_END: 2023-01-25: Display: sf: Add SF Binder calls for QTI Extensions
 };
 
 struct DisplayDeviceState {
@@ -370,6 +334,9 @@ struct DisplayDeviceState {
     std::string displayName;
     std::string uniqueId;
     bool isSecure = false;
+    gui::Uid ownerUid = gui::Uid::INVALID;
+    gui::ISurfaceComposer::ContentAccessPolicy contentAccessPolicy =
+            gui::ISurfaceComposer::ContentAccessPolicy::AllUids;
 
     gui::ISurfaceComposer::OptimizationPolicy optimizationPolicy =
             gui::ISurfaceComposer::OptimizationPolicy::optimizeForPerformance;
@@ -378,6 +345,7 @@ struct DisplayDeviceState {
     Fps requestedRefreshRate;
     hardware::graphics::composer::hal::PowerMode initialPowerMode{
             hardware::graphics::composer::hal::PowerMode::OFF};
+    uint32_t exclusionMask = 0;
 
     static int32_t getNextSequenceId() { return sNextSequenceId++; }
 
@@ -413,11 +381,6 @@ struct DisplayDeviceCreationArgs {
     hardware::graphics::composer::hal::PowerMode initialPowerMode{
             hardware::graphics::composer::hal::PowerMode::OFF};
     bool isPrimary{false};
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-    // QTI_BEGIN
-    android::surfaceflingerextension::QtiDisplaySurfaceExtensionIntf* mQtiDSExtnIntf = nullptr;
-    // QTI_END
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
     // Refer to DisplayDevice::mRequestedRefreshRate, for virtual display only
     Fps requestedRefreshRate;
 };

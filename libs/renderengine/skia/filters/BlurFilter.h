@@ -22,6 +22,7 @@
 #include <SkSurface.h>
 
 #include "../compat/SkiaGpuContext.h"
+#include "LayerSwapChain.h"
 #include "RuntimeEffectManager.h"
 #include "yasvara_kaca_ffi.h"
 
@@ -48,7 +49,8 @@ public:
                                                   const DisplaySettings& display,
                                                   const uint32_t radius,
                                                   const sk_sp<SkImage> blurInput,
-                                                  const SkRect& blurRect) const = 0;
+                                                  const SkRect& blurRect,
+                                                  LayerSwapChain* swapChain = nullptr) const = 0;
 
     /**
      * Draw the blurred content (from the generate method) into the canvas.
@@ -64,6 +66,10 @@ public:
                                 const uint32_t blurRadius, const float zoomScale,
                                 const float blurAlpha, const SkRect& blurRect,
                                 sk_sp<SkImage> blurredImage, sk_sp<SkImage> input);
+
+    void drawBlurRegion(SkCanvas* canvas, const SkPath& effectRegion, const uint32_t blurRadius,
+                        const float zoomScale, const float blurAlpha, const SkRect& blurRect,
+                        sk_sp<SkImage> blurredImage, sk_sp<SkImage> input);
 
     float getMaxCrossFadeRadius() const;
 
@@ -82,10 +88,19 @@ public:
     bool needsSharpBackdrop(uint32_t bgBlurRadius, bool hasRoundedRegions,
                             uint32_t minRegionRadius) const;
 
-    virtual void preallocateBuffers(SkiaGpuContext* context, ui::Size size) {}
-    virtual bool areBuffersPreallocated(const SkiaGpuContext* context, ui::Size displaySize) const {
+    virtual std::vector<std::shared_ptr<AutoBackendTexture::LocalRef>> allocateBuffers(
+            SkiaGpuContext* /* context */, ui::Size /* size */, bool /* isProtected */ = false) {
+        return {};
+    }
+    virtual bool areBuffersPreallocated(const SkiaGpuContext* /* context */,
+                                        ui::Size /* displaySize */,
+                                        LayerSwapChain* /* chain */ = nullptr) const {
         return true;
     }
+    virtual void clearPreallocatedBuffers(SkiaGpuContext*) {}
+    virtual bool swapChains(LayerSwapChain* /* swapChain */ = nullptr) { return false; }
+    virtual void firstFrame(LayerSwapChain* /* swapChain */ = nullptr) {}
+    virtual bool supportsPipelining() const { return false; }
 
     // Marks the most recent generateTemporaryImage() output as pinned in SkiaRenderEngine's
     // cross-frame primary backdrop blur cache.
@@ -138,6 +153,11 @@ private:
         int originalIdx = -1;
         bool valid = false;
     };
+
+    SkPaint setupBlurPaint(SkCanvas* canvas, const SkRect& effectBounds, float rTL, float rTR,
+                           float rBR, float rBL, bool isRounded, const uint32_t blurRadius,
+                           const float zoomScale, const float blurAlpha, const SkRect& blurRect,
+                           sk_sp<SkImage> blurredImage, sk_sp<SkImage> input);
 
     // To avoid downscaling artifacts, we interpolate the blurred fbo with the full composited
     // image, up to this radius.

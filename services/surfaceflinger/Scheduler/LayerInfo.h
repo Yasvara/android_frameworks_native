@@ -59,7 +59,7 @@ class LayerInfo {
     static constexpr size_t kFrequentLayerWindowSize = 4;
     static constexpr Fps kMinFpsForFrequentLayer = 10_Hz;
     static constexpr auto kMaxPeriodForFrequentLayerNs =
-            std::chrono::nanoseconds(kMinFpsForFrequentLayer.getPeriodNsecs()) + 51ms;
+            std::chrono::nanoseconds(kMinFpsForFrequentLayer.getPeriodNsecs()) + 1ms;
     static constexpr size_t kNumSmallDirtyThreshold = 2;
     static constexpr auto kMinSustainedContentPeriodNs = std::chrono::nanoseconds(500ms);
 
@@ -218,6 +218,7 @@ public:
     ui::Transform getTransform() const;
     RefreshRateSelector* getRefreshRateSelector() const;
     LayerFilter getLayerFilter() const;
+    std::vector<LayerFilter> getCloneFilters() const;
 
     // Returns a C string for tracing a vote
     const char* getTraceTag(LayerHistory::LayerVoteType type) const;
@@ -384,6 +385,7 @@ struct LayerProps {
     bool isSmallDirty = false;
     bool isFrontBuffered = false;
     RefreshRateSelector* refreshRateSelector = nullptr;
+    std::vector<LayerFilter> clones;
 };
 
 } // namespace scheduler

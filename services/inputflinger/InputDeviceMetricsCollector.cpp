@@ -19,13 +19,11 @@
 
 #include "InputDeviceMetricsSource.h"
 
-#include <android-base/stringprintf.h>
 #include <input/Input.h>
 #include <input/PrintTools.h>
 
 namespace android {
 
-using android::base::StringPrintf;
 using std::chrono::nanoseconds;
 using std::chrono_literals::operator""ns;
 
@@ -136,6 +134,14 @@ void InputDeviceMetricsCollector::notifyInputDevicesChanged(
         onInputDevicesChanged(args.inputDeviceInfos);
     }
     mNextListener.notify(args);
+}
+
+void InputDeviceMetricsCollector::notifyWindowInfos(const NotifyWindowInfosArgs& args) {
+    mNextListener.notify(args);
+}
+
+void InputDeviceMetricsCollector::notifyDisplayTopology(NotifyDisplayTopologyArgs&& args) {
+    mNextListener.notify(std::move(args));
 }
 
 void InputDeviceMetricsCollector::notifyKey(const NotifyKeyArgs& args) {
@@ -278,7 +284,7 @@ void InputDeviceMetricsCollector::onInputDeviceUsage(DeviceId deviceId, nanoseco
     }
 
     auto [sessionIt, _] =
-            mActiveUsageSessions.try_emplace(deviceId, ActiveSession(mUsageSessionTimeout, eventTime));
+            mActiveUsageSessions.try_emplace(deviceId, mUsageSessionTimeout, eventTime);
     for (InputDeviceUsageSource source : getSources(infoIt->second)) {
         sessionIt->second.recordUsage(eventTime, source);
     }
@@ -334,7 +340,7 @@ void InputDeviceMetricsCollector::ActiveSession::recordUsage(nanoseconds eventTi
     // We assume that event times for subsequent events are always monotonically increasing for each
     // input device.
     auto [activeSourceIt, inserted] =
-            mActiveSessionsBySource.try_emplace(source, UsageSession(eventTime, eventTime));
+            mActiveSessionsBySource.try_emplace(source, eventTime, eventTime);
     if (!inserted) {
         activeSourceIt->second.end = eventTime;
     }
@@ -351,7 +357,7 @@ void InputDeviceMetricsCollector::ActiveSession::recordInteraction(const Interac
     }
 
     for (Uid uid : std::get<std::set<Uid>>(interaction)) {
-        auto [activeUidIt, inserted] = mActiveSessionsByUid.try_emplace(uid, UsageSession(timestamp, timestamp));
+        auto [activeUidIt, inserted] = mActiveSessionsByUid.try_emplace(uid, timestamp, timestamp);
         if (!inserted) {
             activeUidIt->second.end = timestamp;
         }

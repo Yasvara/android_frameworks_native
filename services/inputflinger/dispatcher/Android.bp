@@ -44,7 +44,6 @@ filegroup {
         "InputEventTimeline.cpp",
         "InputState.cpp",
         "InputTarget.cpp",
-        "LatencyAggregator.cpp",
         "LatencyAggregatorWithHistograms.cpp",
         "LatencyTracker.cpp",
         "Monitor.cpp",
@@ -58,9 +57,6 @@ cc_defaults {
     name: "libinputdispatcher_defaults",
     srcs: [
         ":libinputdispatcher_sources",
-    ],
-    cflags: [
-        "-Wno-ambiguous-reversed-operator",
     ],
     shared_libs: [
         "libbase",
@@ -84,7 +80,6 @@ cc_defaults {
         "libattestation",
         "libgui_window_info_static",
         "libperfetto_client_experimental",
-        "perfetto_winscope_extensions_zero",
     ],
     target: {
         android: {
@@ -94,10 +89,10 @@ cc_defaults {
         },
     },
     header_libs: [
+        "frameworks-native-tracing-winscope-pbzero-cc-protos",
         "libinputdispatcher_headers",
         "libinputflinger_headers",
     ],
-    sdclang: false,
 }
 
 cc_library_static {

@@ -474,13 +474,11 @@ bool BlurFilter::needsSharpBackdrop(uint32_t bgBlurRadius, bool hasRoundedRegion
                                              mMaxCrossFadeRadius);
 }
 
-void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
-                                const uint32_t blurRadius, const float zoomScale,
-                                const float blurAlpha,
-                                const SkRect& blurRect, sk_sp<SkImage> blurredImage,
-                                sk_sp<SkImage> input) {
-    SFTRACE_CALL();
-
+SkPaint BlurFilter::setupBlurPaint(SkCanvas* canvas, const SkRect& bounds, float rTL, float rTR,
+                                   float rBR, float rBL, bool isRounded, const uint32_t blurRadius,
+                                   const float zoomScale, const float blurAlpha,
+                                   const SkRect& blurRect, sk_sp<SkImage> blurredImage,
+                                   sk_sp<SkImage> input) {
     SkPaint paint;
     paint.setAlphaf(blurAlpha);
 
@@ -516,20 +514,11 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
     }
 
     const YasKacaConfig cfg = getLiveKacaConfig();
-    const SkRect& bounds = effectRegion.rect();
-    auto cornerMax = [&](SkRRect::Corner c) {
-        const SkVector r = effectRegion.radii(c);
-        return std::max(r.fX, r.fY);
-    };
-    const float rTL = cornerMax(SkRRect::kUpperLeft_Corner);
-    const float rTR = cornerMax(SkRRect::kUpperRight_Corner);
-    const float rBR = cornerMax(SkRRect::kLowerRight_Corner);
-    const float rBL = cornerMax(SkRRect::kLowerLeft_Corner);
     const float cornerRadius = std::max({rTL, rTR, rBR, rBL});
 
     YasKacaSurfaceUniforms u{};
     yasvara_kaca_solve_region(bounds.width(), bounds.height(), cornerRadius, blurRadius,
-                              mMaxCrossFadeRadius, !effectRegion.isRect(), &cfg, &u);
+                              mMaxCrossFadeRadius, isRounded, &cfg, &u);
 
     auto makeInputShader = [&]() -> sk_sp<SkShader> {
         LOG_THREAD_STATE_AND_CRASH_IF(!input);
@@ -654,6 +643,28 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         paint.setShader(blurShader);
     }
 
+    return paint;
+}
+
+void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
+                                const uint32_t blurRadius, const float zoomScale,
+                                const float blurAlpha, const SkRect& blurRect,
+                                sk_sp<SkImage> blurredImage, sk_sp<SkImage> input) {
+    SFTRACE_CALL();
+
+    auto cornerMax = [&](SkRRect::Corner c) {
+        const SkVector r = effectRegion.radii(c);
+        return std::max(r.fX, r.fY);
+    };
+    const float rTL = cornerMax(SkRRect::kUpperLeft_Corner);
+    const float rTR = cornerMax(SkRRect::kUpperRight_Corner);
+    const float rBR = cornerMax(SkRRect::kLowerRight_Corner);
+    const float rBL = cornerMax(SkRRect::kLowerLeft_Corner);
+
+    SkPaint paint = setupBlurPaint(canvas, effectRegion.rect(), rTL, rTR, rBR, rBL,
+                                   !effectRegion.isRect(), blurRadius, zoomScale, blurAlpha,
+                                   blurRect, blurredImage, input);
+
     if (effectRegion.isRect()) {
         if (blurAlpha == 1.0f) {
             paint.setBlendMode(SkBlendMode::kSrc);
@@ -663,6 +674,19 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         paint.setAntiAlias(true);
         canvas->drawRRect(effectRegion, paint);
     }
+}
+
+void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkPath& effectRegion,
+                                const uint32_t blurRadius, const float zoomScale,
+                                const float blurAlpha, const SkRect& blurRect,
+                                sk_sp<SkImage> blurredImage, sk_sp<SkImage> input) {
+    SFTRACE_CALL();
+
+    SkPaint paint = setupBlurPaint(canvas, effectRegion.getBounds(), 0.0f, 0.0f, 0.0f, 0.0f, false,
+                                   blurRadius, zoomScale, blurAlpha, blurRect, blurredImage, input);
+
+    paint.setAntiAlias(true);
+    canvas->drawPath(effectRegion, paint);
 }
 
 } // namespace skia

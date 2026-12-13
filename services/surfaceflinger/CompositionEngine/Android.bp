@@ -16,6 +16,7 @@ cc_defaults {
         "librenderengine_deps",
         "libtimestats_deps",
         "surfaceflinger_defaults",
+        "libsurfaceflinger_proto_deps",
         "poweradvisor_deps",
     ],
     cflags: [
@@ -38,7 +39,6 @@ cc_defaults {
         "libutils",
     ],
     static_libs: [
-        "liblayers_proto",
         "libguiflags",
         "libmath",
         "librenderengine",
@@ -48,14 +48,14 @@ cc_defaults {
         "libprocessgroup",
         "libprocessgroup_util",
         "libjsoncpp",
-        "libsurfaceflinger_common",
     ],
     header_libs: [
         "android.hardware.graphics.composer@2.1-command-buffer",
         "android.hardware.graphics.composer@2.2-command-buffer",
         "android.hardware.graphics.composer@2.3-command-buffer",
         "android.hardware.graphics.composer@2.4-command-buffer",
-        "android.hardware.graphics.composer3-command-buffer-V5",
+        "android.hardware.graphics.composer3-command-buffer-latest",
+        "frameworks-native-trace-packet-pbzero-cc-protos",
         "libsurfaceflinger_backend_headers",
     ],
 }
@@ -92,10 +92,6 @@ cc_library {
     defaults: [
         "libcompositionengine_defaults",
         "libsurfaceflinger_common_deps",
-        "libqtisurfaceflingerextension_defaults",
-    ],
-    static_libs: [
-        "libqticompositionengineextension",
     ],
     cflags: select(soong_config_variable("surfaceflinger", "udfps_lib"), {
         any @ flag_val: ["-DTARGET_PROVIDES_UDFPS_LIB"],
@@ -133,12 +129,6 @@ cc_library {
         "libgtest",
         "libgmock",
         "libcompositionengine",
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-        "libqticompositionengineextension",
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
-    ],
-    shared_libs: [
-        "server_configurable_flags",
     ],
     local_include_dirs: ["include"],
     export_include_dirs: ["include"],
@@ -164,11 +154,14 @@ cc_test {
         "libsurfaceflinger_common_test_deps",
     ],
     srcs: [
+        ":libcompositionengine_sources",
         ":libsurfaceflinger_backend_mock_sources",
         ":libsurfaceflinger_backend_sources",
+        ":libsurfaceflinger_dirtyscope_sources",
         "tests/planner/CachedSetTest.cpp",
         "tests/planner/FlattenerTest.cpp",
         "tests/planner/LayerStateTest.cpp",
+        "tests/planner/PlannerTest.cpp",
         "tests/planner/PredictorTest.cpp",
         "tests/planner/TexturePoolTest.cpp",
         "tests/CompositionEngineTest.cpp",
@@ -185,16 +178,12 @@ cc_test {
         "libsurfaceflinger_backend_mock_headers",
     ],
     static_libs: [
-        "libcompositionengine",
         "libcompositionengine_mocks",
         "libflagtest",
         "libgmock",
         "libgtest",
         "libgui_mocks",
         "librenderengine_mocks",
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-        "libqticompositionengineextension",
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
     ],
     shared_libs: [
         "libbinder_ndk",

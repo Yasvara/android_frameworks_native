@@ -14,18 +14,6 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-/* Changes from Qualcomm Innovation Center are provided under the following license:
- *
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
-// QTI_BEGIN: 2024-02-28: Display: sf: Add check for unknown dataspace
- * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
-// QTI_END: 2024-02-28: Display: sf: Add check for unknown dataspace
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
- * SPDX-License-Identifier: BSD-3-Clause-Clear
- */
-
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
 // TODO(b/129481165): remove the #pragma below and fix conversion issues
 
 #pragma clang diagnostic push
@@ -38,6 +26,7 @@
 #include <android-base/properties.h>
 #include <android-base/stringprintf.h>
 #include <binder/IPCThreadState.h>
+#include <common/FlagManager.h>
 #include <common/trace.h>
 #include <compositionengine/CompositionEngine.h>
 #include <compositionengine/Display.h>
@@ -73,16 +62,12 @@
 #include <algorithm>
 #include <optional>
 
-#include "DisplayDevice.h"
 #include "DisplayHardware/HWComposer.h"
 #include "FrameTracer/FrameTracer.h"
 #include "FrontEnd/LayerCreationArgs.h"
 #include "FrontEnd/LayerHandle.h"
 #include "Layer.h"
 #include "LayerProtoHelper.h"
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-#include "QtiExtension/QtiSurfaceFlingerExtensionIntf.h"
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
 #include "Scheduler/FrameTimeline.h"
 #include "SurfaceFlinger.h"
 #include "TimeStats/TimeStats.h"
@@ -132,12 +117,6 @@ TimeStats::SetFrameRateVote frameRateToSetFrameRateVotePayload(Layer::FrameRate 
 
 } // namespace
 
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-namespace surfaceflingerextension {
-class QtiSurfaceFlingerExtensionIntf;
-} // namespace surfaceflingerextension
-
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
 using namespace ftl::flag_operators;
 
 using base::StringAppendF;
@@ -178,9 +157,8 @@ Layer::Layer(const surfaceflinger::LayerCreationArgs& args)
     mOwnerAppId = mOwnerUid % PER_USER_RANGE;
 
     mPotentialCursor = args.flags & ISurfaceComposerClient::eCursorWindow;
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-    mQtiLayerClass = mFlinger->mQtiSFExtnIntf->qtiGetLayerClass(mName);
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
+    mLayerFEs.emplace_back(frontend::LayerHierarchy::TraversalPath{static_cast<uint32_t>(sequence)},
+                           args.flinger->getFactory().createLayerFE(mName, this));
 }
 
 void Layer::onFirstRef() {
@@ -215,7 +193,7 @@ Layer::~Layer() {
     }
     if (hasTrustedPresentationListener()) {
         mFlinger->mNumTrustedPresentationListeners--;
-        updateTrustedPresentationState(nullptr, nullptr, -1 /* time_in_ms */, true /* leaveState*/);
+        clearTrustedPresentationState();
     }
 }
 
@@ -238,35 +216,32 @@ sp<IBinder> Layer::getHandle() {
 // ---------------------------------------------------------------------------
 
 // No early returns.
-void Layer::updateTrustedPresentationState(const DisplayDevice* display,
-                                           const frontend::LayerSnapshot* snapshot,
-                                           int64_t time_in_ms, bool leaveState) {
+void Layer::updateTrustedPresentationState(const compositionengine::Display& display,
+                                           const frontend::LayerSnapshot& snapshot,
+                                           int64_t time_in_ms) {
     if (!hasTrustedPresentationListener()) {
         return;
     }
     const bool lastState = mLastComputedTrustedPresentationState;
     mLastComputedTrustedPresentationState = false;
 
-    if (!leaveState) {
-        const auto outputLayer = findOutputLayerForDisplay(display, snapshot->path);
-        if (outputLayer != nullptr) {
-            if (outputLayer->getState().coveredRegionExcludingDisplayOverlays) {
-                Region coveredRegion =
-                        *outputLayer->getState().coveredRegionExcludingDisplayOverlays;
-                mLastComputedTrustedPresentationState =
-                        computeTrustedPresentationState(snapshot->geomLayerBounds,
-                                                        snapshot->sourceBounds(), coveredRegion,
-                                                        snapshot->transformedBounds,
-                                                        snapshot->alpha,
-                                                        snapshot->geomLayerTransform,
-                                                        mTrustedPresentationThresholds);
-            } else {
-                ALOGE("CoveredRegionExcludingDisplayOverlays was not set for %s. Don't compute "
-                      "TrustedPresentationState",
-                      getDebugName());
-            }
+    if (const auto outputLayer = findOutputLayerForDisplay(display, snapshot.path)) {
+        if (outputLayer->getState().coveredRegionExcludingDisplayOverlays) {
+            Region coveredRegion = *outputLayer->getState().coveredRegionExcludingDisplayOverlays;
+            mLastComputedTrustedPresentationState =
+                    computeTrustedPresentationState(snapshot.geomLayerBounds,
+                                                    snapshot.sourceBounds(), coveredRegion,
+                                                    snapshot.transformedBounds.get(),
+                                                    snapshot.alpha,
+                                                    snapshot.geomLayerTransform.get(),
+                                                    mTrustedPresentationThresholds);
+        } else {
+            ALOGE("CoveredRegionExcludingDisplayOverlays was not set for %s. Don't compute "
+                  "TrustedPresentationState",
+                  getDebugName());
         }
     }
+
     const bool newState = mLastComputedTrustedPresentationState;
     if (lastState && !newState) {
         // We were in the trusted presentation state, but now we left it,
@@ -290,6 +265,25 @@ void Layer::updateTrustedPresentationState(const DisplayDevice* display,
          mTrustedPresentationThresholds.stabilityRequirementMs)) {
         mLastReportedTrustedPresentationState = true;
         mTrustedPresentationListener.invoke(true);
+    }
+}
+
+void Layer::clearTrustedPresentationState() {
+    if (!hasTrustedPresentationListener()) {
+        return;
+    }
+    const bool lastState = mLastComputedTrustedPresentationState;
+    mLastComputedTrustedPresentationState = false;
+
+    if (lastState) {
+        // We were in the trusted presentation state, but now we left it,
+        // emit the callback if needed
+        if (mLastReportedTrustedPresentationState) {
+            mLastReportedTrustedPresentationState = false;
+            mTrustedPresentationListener.invoke(false);
+        }
+        // Reset the timer
+        mEnteredTrustedPresentationStateTime = -1;
     }
 }
 
@@ -358,8 +352,8 @@ const char* Layer::getDebugName() const {
 // ---------------------------------------------------------------------------
 
 aidl::android::hardware::graphics::composer3::Composition Layer::getCompositionType(
-        const DisplayDevice& display) const {
-    const auto outputLayer = findOutputLayerForDisplay(&display);
+        const compositionengine::Display& display) const {
+    const auto outputLayer = findOutputLayerForDisplay(display);
     return getCompositionType(outputLayer);
 }
 
@@ -412,7 +406,9 @@ bool Layer::isLayerFocusedBasedOnPriority(int32_t priority) {
 
 void Layer::setFrameTimelineVsyncForBufferTransaction(const FrameTimelineInfo& info,
                                                       nsecs_t postTime, gui::GameMode gameMode,
-                                                      int32_t systemContentPriority)
+                                                      int32_t systemContentPriority,
+                                                      LatchedFenceState latchedFenceState,
+                                                      gui::Pid callingPidForFrameTimeline)
         REQUIRES(mFlinger->mStateLock) {
     mDrawingState.postTime = postTime;
 
@@ -430,16 +426,20 @@ void Layer::setFrameTimelineVsyncForBufferTransaction(const FrameTimelineInfo& i
     } else {
         mDrawingState.bufferSurfaceFrameTX =
                 createSurfaceFrameForBuffer(info, postTime, mTransactionName, gameMode,
-                                            systemContentPriority);
+                                            systemContentPriority, latchedFenceState,
+                                            callingPidForFrameTimeline);
     }
 
     setFrameTimelineVsyncForSkippedFrames(info, postTime, mTransactionName, gameMode,
-                                          systemContentPriority);
+                                          systemContentPriority, latchedFenceState,
+                                          callingPidForFrameTimeline);
 }
 
 void Layer::setFrameTimelineVsyncForBufferlessTransaction(const FrameTimelineInfo& info,
                                                           nsecs_t postTime, gui::GameMode gameMode,
-                                                          int32_t systemContentPriority) {
+                                                          int32_t systemContentPriority,
+                                                          LatchedFenceState latchedFenceState,
+                                                          gui::Pid callingPidForFrameTimeline) {
     mDrawingState.frameTimelineInfo = info;
     mDrawingState.postTime = postTime;
     setTransactionFlags(eTransactionNeeded);
@@ -458,19 +458,22 @@ void Layer::setFrameTimelineVsyncForBufferlessTransaction(const FrameTimelineInf
     auto it = mDrawingState.bufferlessSurfaceFramesTX.find(info.vsyncId);
     if (it == mDrawingState.bufferlessSurfaceFramesTX.end()) {
         auto surfaceFrame =
-                createSurfaceFrameForTransaction(info, postTime, gameMode, systemContentPriority);
+                createSurfaceFrameForTransaction(info, postTime, gameMode, systemContentPriority,
+                                                 latchedFenceState, callingPidForFrameTimeline);
         mDrawingState.bufferlessSurfaceFramesTX[info.vsyncId] = surfaceFrame;
     } else {
         if (it->second->getPresentState() == PresentState::Presented) {
             // If the SurfaceFrame was already presented, its safe to overwrite it since it must
             // have been from previous vsync.
             it->second = createSurfaceFrameForTransaction(info, postTime, gameMode,
-                                                          systemContentPriority);
+                                                          systemContentPriority, latchedFenceState,
+                                                          callingPidForFrameTimeline);
         }
     }
 
     setFrameTimelineVsyncForSkippedFrames(info, postTime, mTransactionName, gameMode,
-                                          systemContentPriority);
+                                          systemContentPriority, latchedFenceState,
+                                          callingPidForFrameTimeline);
 }
 
 void Layer::addSurfaceFrameDroppedForBuffer(std::shared_ptr<scheduler::SurfaceFrame>& surfaceFrame,
@@ -492,13 +495,16 @@ void Layer::addSurfaceFramePresentedForBuffer(
 
 std::shared_ptr<scheduler::SurfaceFrame> Layer::createSurfaceFrameForTransaction(
         const FrameTimelineInfo& info, nsecs_t postTime, gui::GameMode gameMode,
-        int32_t systemContentPriority) REQUIRES(mFlinger->mStateLock) {
+        int32_t systemContentPriority, LatchedFenceState latchedFenceState,
+        gui::Pid callingPidForFrameTimeline) REQUIRES(mFlinger->mStateLock) {
     auto surfaceFrame =
-            mFlinger->mFrameTimeline->createSurfaceFrameForToken(info, mOwnerPid, mOwnerUid,
-                                                                 getSequence(), mName,
+            mFlinger->mFrameTimeline->createSurfaceFrameForToken(info, gui::Pid(mOwnerPid),
+                                                                 mOwnerUid, getSequence(), mName,
                                                                  mTransactionName,
                                                                  /*isBuffer*/ false, gameMode,
-                                                                 systemContentPriority);
+                                                                 systemContentPriority,
+                                                                 latchedFenceState,
+                                                                 callingPidForFrameTimeline);
     // Buffer hasn't yet been latched, so use mDrawingState
     surfaceFrame->setDesiredPresentTime(mDrawingState.desiredPresentTime);
 
@@ -515,12 +521,16 @@ std::shared_ptr<scheduler::SurfaceFrame> Layer::createSurfaceFrameForTransaction
 
 std::shared_ptr<scheduler::SurfaceFrame> Layer::createSurfaceFrameForBuffer(
         const FrameTimelineInfo& info, nsecs_t queueTime, std::string debugName,
-        gui::GameMode gameMode, int32_t systemContentPriority) REQUIRES(mFlinger->mStateLock) {
+        gui::GameMode gameMode, int32_t systemContentPriority, LatchedFenceState latchedFenceState,
+        gui::Pid callingPidForFrameTimeline) REQUIRES(mFlinger->mStateLock) {
     auto surfaceFrame =
-            mFlinger->mFrameTimeline->createSurfaceFrameForToken(info, mOwnerPid, mOwnerUid,
-                                                                 getSequence(), mName, debugName,
+            mFlinger->mFrameTimeline->createSurfaceFrameForToken(info, gui::Pid(mOwnerPid),
+                                                                 mOwnerUid, getSequence(), mName,
+                                                                 debugName,
                                                                  /*isBuffer*/ true, gameMode,
-                                                                 systemContentPriority);
+                                                                 systemContentPriority,
+                                                                 latchedFenceState,
+                                                                 callingPidForFrameTimeline);
     // Buffer hasn't yet been latched, so use mDrawingState
     surfaceFrame->setDesiredPresentTime(mDrawingState.desiredPresentTime);
     surfaceFrame->setActualStartTime(info.startTimeNanos);
@@ -535,7 +545,9 @@ std::shared_ptr<scheduler::SurfaceFrame> Layer::createSurfaceFrameForBuffer(
 
 void Layer::setFrameTimelineVsyncForSkippedFrames(const FrameTimelineInfo& info, nsecs_t postTime,
                                                   std::string debugName, gui::GameMode gameMode,
-                                                  int32_t systemContentPriority)
+                                                  int32_t systemContentPriority,
+                                                  LatchedFenceState latchedFenceState,
+                                                  gui::Pid callingPidForFrameTimeline)
         REQUIRES(mFlinger->mStateLock) {
     if (info.skippedFrameVsyncId == FrameTimelineInfo::INVALID_VSYNC_ID) {
         return;
@@ -546,10 +558,12 @@ void Layer::setFrameTimelineVsyncForSkippedFrames(const FrameTimelineInfo& info,
 
     auto surfaceFrame =
             mFlinger->mFrameTimeline->createSurfaceFrameForToken(skippedFrameTimelineInfo,
-                                                                 mOwnerPid, mOwnerUid,
+                                                                 gui::Pid(mOwnerPid), mOwnerUid,
                                                                  getSequence(), mName, debugName,
                                                                  /*isBuffer*/ false, gameMode,
-                                                                 systemContentPriority);
+                                                                 systemContentPriority,
+                                                                 latchedFenceState,
+                                                                 callingPidForFrameTimeline);
     // Buffer hasn't yet been latched, so use mDrawingState
     surfaceFrame->setDesiredPresentTime(mDrawingState.desiredPresentTime);
     surfaceFrame->setActualStartTime(skippedFrameTimelineInfo.skippedFrameStartTimeNanos);
@@ -590,9 +604,6 @@ void Layer::miniDumpHeader(std::string& result) {
     result.append(" Layer name\n");
     result.append("           Z | ");
     result.append(" Window Type | ");
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-    result.append(" Layer Class |");
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
     result.append(" Comp Type | ");
     result.append(" Transform | ");
     result.append("  Disp Frame (LTRB) | ");
@@ -603,8 +614,8 @@ void Layer::miniDumpHeader(std::string& result) {
 }
 
 void Layer::miniDump(std::string& result, const frontend::LayerSnapshot& snapshot,
-                     const DisplayDevice& display) const {
-    const auto outputLayer = findOutputLayerForDisplay(&display, snapshot.path);
+                     const compositionengine::Display& display) const {
+    const auto outputLayer = findOutputLayerForDisplay(display, snapshot.path);
     if (!outputLayer) {
         return;
     }
@@ -613,9 +624,6 @@ void Layer::miniDump(std::string& result, const frontend::LayerSnapshot& snapsho
     StringAppendF(&result, "  %10zu | ", snapshot.globalZ);
     StringAppendF(&result, "  %10d | ",
                   snapshot.layerMetadata.getInt32(gui::METADATA_WINDOW_TYPE, 0));
-// QTI_BEGIN: 2024-01-29: Display: sf: enable layerext in Android V
-    StringAppendF(&result, "  %10d | ", mQtiLayerClass);
-// QTI_END: 2024-01-29: Display: sf: enable layerext in Android V
     StringAppendF(&result, "%10s | ", toString(getCompositionType(outputLayer)).c_str());
     const auto& outputLayerState = outputLayer->getState();
     StringAppendF(&result, "%10s | ", toString(outputLayerState.bufferTransform).c_str());
@@ -687,24 +695,17 @@ void Layer::onDisconnect() {
     mFlinger->mFrameTracer->onDestroy(layerId);
 }
 
-void Layer::writeCompositionStateToProto(perfetto::protos::LayerProto* layerProto,
-                                         ui::LayerStack layerStack) {
-    ftl::FakeGuard guard(mFlinger->mStateLock); // Called from the main thread.
-    ftl::FakeGuard mainThreadGuard(kMainThreadContext);
-
-    // Only populate for the primary display.
-    if (const auto display = mFlinger->getDisplayFromLayerStack(layerStack)) {
-        const auto compositionType = getCompositionType(*display);
-        layerProto->set_hwc_composition_type(
-                static_cast<perfetto::protos::HwcCompositionType>(compositionType));
-        LayerProtoHelper::writeToProto(getVisibleRegion(display),
-                                       [&]() { return layerProto->mutable_visible_region(); });
-    }
+void Layer::writeCompositionStateToProto(com::android::internal::LayerProto* layerProto,
+                                         const compositionengine::Display& display) {
+    const auto compositionType = getCompositionType(display);
+    layerProto->set_hwc_composition_type(
+            static_cast<com::android::internal::HwcCompositionType>(compositionType));
+    LayerProtoHelper::writeToProto(getVisibleRegion(display),
+                                   [&]() { return layerProto->mutable_visible_region(); });
 }
 
 compositionengine::OutputLayer* Layer::findOutputLayerForDisplay(
-        const DisplayDevice* display) const {
-    if (!display) return nullptr;
+        const compositionengine::Display& display) const {
     sp<LayerFE> layerFE;
     frontend::LayerHierarchy::TraversalPath path{.id = static_cast<uint32_t>(sequence)};
     for (auto& [p, layer] : mLayerFEs) {
@@ -714,12 +715,12 @@ compositionengine::OutputLayer* Layer::findOutputLayerForDisplay(
     }
 
     if (!layerFE) return nullptr;
-    return display->getCompositionDisplay()->getOutputLayerForLayer(layerFE);
+    return display.getOutputLayerForLayer(layerFE);
 }
 
 compositionengine::OutputLayer* Layer::findOutputLayerForDisplay(
-        const DisplayDevice* display, const frontend::LayerHierarchy::TraversalPath& path) const {
-    if (!display) return nullptr;
+        const compositionengine::Display& display,
+        const frontend::LayerHierarchy::TraversalPath& path) const {
     sp<LayerFE> layerFE;
     for (auto& [p, layer] : mLayerFEs) {
         if (p == path) {
@@ -728,10 +729,10 @@ compositionengine::OutputLayer* Layer::findOutputLayerForDisplay(
     }
 
     if (!layerFE) return nullptr;
-    return display->getCompositionDisplay()->getOutputLayerForLayer(layerFE);
+    return display.getOutputLayerForLayer(layerFE);
 }
 
-Region Layer::getVisibleRegion(const DisplayDevice* display) const {
+Region Layer::getVisibleRegion(const compositionengine::Display& display) const {
     const auto outputLayer = findOutputLayerForDisplay(display);
     return outputLayer ? outputLayer->getState().visibleRegion : Region();
 }
@@ -829,7 +830,9 @@ void Layer::prepareReleaseCallbacks(ftl::Future<FenceResult> futureFenceResult,
         mAdditionalPreviousReleaseFences.emplace_or_replace(layerStack,
                                                             std::move(futureFenceResult));
     }
+}
 
+void Layer::onPresented(ui::LayerStack layerStack) {
     if (mBufferInfo.mBuffer) {
         mPreviouslyPresentedLayerStacks.push_back(layerStack);
     }
@@ -880,9 +883,10 @@ bool Layer::setTransformToDisplayInverse(bool transformToDisplayInverse) {
 
 void Layer::releasePreviousBuffer() REQUIRES(mFlinger->mStateLock) {
     mReleasePreviousBuffer = true;
-    if (!mBufferInfo.mBuffer ||
-        (!mDrawingState.buffer->hasSameBuffer(*mBufferInfo.mBuffer) ||
-         mDrawingState.frameNumber != mBufferInfo.mFrameNumber)) {
+    bool previousBufferNeverLatched = !mBufferInfo.mBuffer ||
+            (!mDrawingState.buffer->hasSameBuffer(*mBufferInfo.mBuffer) ||
+             mDrawingState.frameNumber != mBufferInfo.mFrameNumber);
+    if (previousBufferNeverLatched) {
         // If mDrawingState has a buffer, and we are about to update again
         // before swapping to drawing state, then the first buffer will be
         // dropped and we should decrement the pending buffer count and
@@ -890,14 +894,7 @@ void Layer::releasePreviousBuffer() REQUIRES(mFlinger->mStateLock) {
         callReleaseBufferCallback(mDrawingState.releaseBufferListener,
                                   mDrawingState.buffer->getBuffer(), mDrawingState.frameNumber,
                                   mDrawingState.acquireFence);
-        const int32_t layerId = getSequence();
-        mFlinger->mTimeStats->removeTimeRecord(layerId, mDrawingState.frameNumber);
-        decrementPendingBufferCount();
-        if (mDrawingState.bufferSurfaceFrameTX != nullptr &&
-            mDrawingState.bufferSurfaceFrameTX->getPresentState() != PresentState::Presented) {
-            addSurfaceFrameDroppedForBuffer(mDrawingState.bufferSurfaceFrameTX, systemTime());
-            mDrawingState.bufferSurfaceFrameTX.reset();
-        }
+        recordDropFrameStats();
     } else if (EARLY_RELEASE_ENABLED && mLastClientCompositionFence != nullptr) {
         callReleaseBufferCallback(mDrawingState.releaseBufferListener,
                                   mDrawingState.buffer->getBuffer(), mDrawingState.frameNumber,
@@ -918,12 +915,28 @@ void Layer::resetDrawingStateBufferInfo() {
     mDrawingState.releaseBufferEndpoint = nullptr;
 }
 
-bool Layer::setRenderCommandBufferFrameId(uint64_t frameId,
-                                          nsecs_t renderCommandBufferFrameIdQueueTime,
-                                          nsecs_t postTime, nsecs_t desiredPresentTime,
-                                          bool isAutoTimestamp, const FrameTimelineInfo& info,
-                                          gui::GameMode gameMode, int32_t systemContentPriority)
-        REQUIRES(mFlinger->mStateLock) {
+void Layer::recordDropFrameStats() {
+    const int32_t layerId = getSequence();
+    mFlinger->mTimeStats->removeTimeRecord(layerId, mDrawingState.frameNumber);
+    decrementPendingBufferCount();
+    if (mDrawingState.bufferSurfaceFrameTX != nullptr &&
+        mDrawingState.bufferSurfaceFrameTX->getPresentState() != PresentState::Presented) {
+        addSurfaceFrameDroppedForBuffer(mDrawingState.bufferSurfaceFrameTX, systemTime());
+        mDrawingState.bufferSurfaceFrameTX.reset();
+    }
+}
+
+bool Layer::setRenderCommandBufferFrameId(
+        uint64_t frameId, nsecs_t renderCommandBufferFrameIdQueueTime, nsecs_t postTime,
+        nsecs_t desiredPresentTime, bool isAutoTimestamp, const FrameTimelineInfo& info,
+        gui::GameMode gameMode, int32_t systemContentPriority, LatchedFenceState latchedFenceState,
+        gui::Pid callingPidForFrameTimeline) REQUIRES(mFlinger->mStateLock) {
+    // If these two frameIds don't match it means whatever we last set as the
+    // drawing state frameId was never "latched", aka it was dropped.
+    if (mDrawingState.renderCommandBufferFrameId != mBufferInfo.mFrameNumber) {
+        recordDropFrameStats();
+    }
+
     mDrawingState.desiredPresentTime = desiredPresentTime;
     mDrawingState.isAutoTimestamp = isAutoTimestamp;
     mDrawingState.latchedVsyncId = info.vsyncId;
@@ -936,10 +949,8 @@ bool Layer::setRenderCommandBufferFrameId(uint64_t frameId,
     const int32_t layerId = getSequence();
     mFlinger->mTimeStats->setPostTime(layerId, mDrawingState.frameNumber, getName().c_str(), mOwnerUid, postTime, gameMode);
 
-    setFrameTimelineVsyncForBufferTransaction(info, postTime, gameMode, systemContentPriority);
-
-    // TODO: After we deal with "latching" we should implement the "drop" logic
-    // in releasePreviousBuffer
+    setFrameTimelineVsyncForBufferTransaction(info, postTime, gameMode, systemContentPriority,
+                                              latchedFenceState, callingPidForFrameTimeline);
 
     // TODO (b/485971052): We may need to do something similar to
     // the "dequeueTime > 0" block in setBuffer
@@ -949,19 +960,16 @@ bool Layer::setRenderCommandBufferFrameId(uint64_t frameId,
 bool Layer::setBuffer(std::shared_ptr<renderengine::ExternalTexture>& buffer,
                       const BufferData& bufferData, nsecs_t postTime, nsecs_t desiredPresentTime,
                       bool isAutoTimestamp, const FrameTimelineInfo& info, gui::GameMode gameMode,
-                      int32_t systemContentPriority) REQUIRES(mFlinger->mStateLock) {
+                      int32_t systemContentPriority, LatchedFenceState latchedFenceState,
+                      gui::Pid callingPidForFrameTimeline) REQUIRES(mFlinger->mStateLock) {
     SFTRACE_FORMAT("setBuffer %s - hasBuffer=%s", getDebugName(), (buffer ? "true" : "false"));
 
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-    if (bufferData.qtiInvalid) {
-        callReleaseBufferCallback(bufferData.releaseBufferListener, buffer->getBuffer(),
-                                  bufferData.frameNumber, bufferData.acquireFence);
-        return false;
-    }
-
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
     if (mDrawingState.buffer) {
-        releasePreviousBuffer();
+        bool bufferUpdated = !buffer || !mDrawingState.buffer->hasSameBuffer(*buffer) ||
+                mDrawingState.frameNumber != bufferData.frameNumber;
+        if (!FlagManager::getInstance().no_release_on_noop_setbuffer() || bufferUpdated) {
+            releasePreviousBuffer();
+        }
     } else if (buffer) {
         // if we are latching a buffer for the first time then clear the mLastLatchTime since
         // we don't want to incorrectly classify a frame if we miss the desired present time.
@@ -977,12 +985,14 @@ bool Layer::setBuffer(std::shared_ptr<renderengine::ExternalTexture>& buffer,
         setTransactionFlags(eTransactionNeeded);
         mDrawingState.bufferSurfaceFrameTX = nullptr;
         setFrameTimelineVsyncForBufferlessTransaction(info, postTime, gameMode,
-                                                      systemContentPriority);
+                                                      systemContentPriority, latchedFenceState,
+                                                      callingPidForFrameTimeline);
         return true;
     } else {
         // release sideband stream if it exists and a non null buffer is being set
         if (mDrawingState.sidebandStream != nullptr) {
-            setSidebandStream(nullptr, info, postTime, gameMode, systemContentPriority);
+            setSidebandStream(nullptr, info, postTime, gameMode, systemContentPriority,
+                              latchedFenceState, callingPidForFrameTimeline);
         }
     }
 
@@ -1011,7 +1021,8 @@ bool Layer::setBuffer(std::shared_ptr<renderengine::ExternalTexture>& buffer,
     mFlinger->mTimeStats->setPostTime(layerId, mDrawingState.frameNumber, getName().c_str(),
                                       mOwnerUid, postTime, gameMode);
 
-    setFrameTimelineVsyncForBufferTransaction(info, postTime, gameMode, systemContentPriority);
+    setFrameTimelineVsyncForBufferTransaction(info, postTime, gameMode, systemContentPriority,
+                                              latchedFenceState, callingPidForFrameTimeline);
 
     if (bufferData.dequeueTime > 0) {
         const uint64_t bufferId = mDrawingState.buffer->getId();
@@ -1139,7 +1150,8 @@ bool Layer::setDesiredMaxHdrHeadroom(float maxDesiredHdrSdrRatio) {
 
 bool Layer::setSidebandStream(const sp<NativeHandle>& sidebandStream, const FrameTimelineInfo& info,
                               nsecs_t postTime, gui::GameMode gameMode,
-                              int32_t systemContentPriority) REQUIRES(mFlinger->mStateLock) {
+                              int32_t systemContentPriority, LatchedFenceState latchedFenceState,
+                              gui::Pid callingPidForFrameTimeline) REQUIRES(mFlinger->mStateLock) {
     if (mDrawingState.sidebandStream == sidebandStream) return false;
 
     if (mDrawingState.sidebandStream != nullptr && sidebandStream == nullptr) {
@@ -1154,7 +1166,8 @@ bool Layer::setSidebandStream(const sp<NativeHandle>& sidebandStream, const Fram
         resetDrawingStateBufferInfo();
         mDrawingState.bufferSurfaceFrameTX = nullptr;
         setFrameTimelineVsyncForBufferlessTransaction(info, postTime, gameMode,
-                                                      systemContentPriority);
+                                                      systemContentPriority, latchedFenceState,
+                                                      callingPidForFrameTimeline);
     }
     setTransactionFlags(eTransactionNeeded);
     if (!mSidebandStreamChanged.exchange(true)) {
@@ -1181,7 +1194,7 @@ bool Layer::setTransactionCompletedListeners(std::vector<CallbackHandle> handles
             handle.frameNumber = mDrawingState.frameNumber;
             handle.previousFrameNumber = mDrawingState.previousFrameNumber;
             handle.previousBuffer = mDrawingState.previousBuffer;
-            if (mPreviousReleaseBufferEndpoint == handle.listener) {
+            if (handle.releasePreviousBuffer && mPreviousReleaseBufferEndpoint == handle.listener) {
                 // Add fence from previous screenshot now so that it can be dispatched to the
                 // client.
                 for (auto& [_, future] : mAdditionalPreviousReleaseFences) {
@@ -1324,9 +1337,10 @@ void Layer::latchBufferStatsAndHandles(nsecs_t latchTime, nsecs_t expectedPresen
 }
 
 void Layer::gatherBufferInfoRenderCommandBuffer() {
-    // TODO(b/485971052): We should integrate with the pending buffer count trace
-    // and decrement here...but we aren't incrementing anywhere at the moment
-    // so we save this for latter
+    if (mBufferInfo.mFrameNumber != mDrawingState.frameNumber) {
+        decrementPendingBufferCount();
+    }
+
     mBufferInfo.mFrameNumber = mDrawingState.frameNumber;
     mBufferInfo.mFrameLatencyNeeded = true;
     mBufferInfo.mDesiredPresentTime = mDrawingState.desiredPresentTime;
@@ -1376,11 +1390,26 @@ void Layer::gatherBufferInfo() {
                 err = mapper.setDataspace(mBufferInfo.mBuffer->getBuffer()->handle,
                                           static_cast<ui::Dataspace>(mBufferInfo.mDataspace));
             }
-// QTI_BEGIN: 2024-02-28: Display: sf: upsert RenderEngine's caches
-            // GPU drivers cache gralloc metadata which means before we composite we need
-            // to upsert RenderEngine's cache.
-            mBufferInfo.mBuffer->remapBuffer();
-// QTI_END: 2024-02-28: Display: sf: upsert RenderEngine's caches
+
+            // Some GPU drivers may cache gralloc metadata which means before we composite we need
+            // to upsert RenderEngine's caches. Put in a special workaround to be backwards
+            // compatible with old vendors, with a ticking clock.
+            static const int32_t kVendorVersion =
+                    base::GetIntProperty("ro.board.api_level", __ANDROID_API_FUTURE__);
+            if (const auto format =
+                        static_cast<aidl::android::hardware::graphics::common::PixelFormat>(
+                                mBufferInfo.mBuffer->getPixelFormat());
+                err == OK &&
+                (mFlinger->getRenderEngine().bufferDataspaceChangesRequireRemap() ||
+                 kVendorVersion < __ANDROID_API_U__) &&
+                (format ==
+                         aidl::android::hardware::graphics::common::PixelFormat::
+                                 IMPLEMENTATION_DEFINED ||
+                 format == aidl::android::hardware::graphics::common::PixelFormat::YCBCR_420_888 ||
+                 format == aidl::android::hardware::graphics::common::PixelFormat::YV12 ||
+                 format == aidl::android::hardware::graphics::common::PixelFormat::YCBCR_P010)) {
+                mBufferInfo.mBuffer->remapBuffer();
+            }
         }
     }
     if (lastDataspace != mBufferInfo.mDataspace) {
@@ -1448,19 +1477,11 @@ sp<LayerFE> Layer::getCompositionEngineLayerFE(
     }
     auto layerFE = mFlinger->getFactory().createLayerFE(mName, this);
     mLayerFEs.emplace_back(path, layerFE);
-// QTI_BEGIN: 2025-01-07: Display: sf: Update LayerFE's composition state before composition
-
-    if (getBuffer()) {
-        mQtiIsSecureDisplay = mFlinger->mQtiSFExtnIntf->qtiIsSecureDisplay(
-                static_cast<sp<const GraphicBuffer>>(getBuffer()));
-        mQtiIsSecureCamera = mFlinger->mQtiSFExtnIntf->qtiIsSecureCamera(
-                static_cast<sp<const GraphicBuffer>>(getBuffer()));
-    }
-// QTI_END: 2025-01-07: Display: sf: Update LayerFE's composition state before composition
     return layerFE;
 }
 
-void Layer::onCompositionPresented(const DisplayDevice* display,
+void Layer::onCompositionPresented(const compositionengine::Display& display, Fps refreshRate,
+                                   std::optional<PhysicalDisplayId> displayId, bool isPoweredOn,
                                    const std::shared_ptr<FenceTime>& glDoneFence,
                                    const std::shared_ptr<FenceTime>& presentFence,
                                    const CompositorTiming& compositorTiming,
@@ -1494,34 +1515,34 @@ void Layer::onCompositionPresented(const DisplayDevice* display,
         }
     }
 
-    if (display) {
-        const auto activeMode = display->refreshRateSelector().getActiveMode();
-        const Fps refreshRate = activeMode.fps;
-        const std::optional<Fps> renderRate =
-                mFlinger->mScheduler->getFrameRateOverride(getOwnerUid());
+    const std::optional<Fps> renderRate = mFlinger->mScheduler->getFrameRateOverride(getOwnerUid());
+    const auto vote = frameRateToSetFrameRateVotePayload(getFrameRateForLayerTree());
 
-        const auto vote = frameRateToSetFrameRateVotePayload(getFrameRateForLayerTree());
-
-        if (presentFence->isValid()) {
-            mFlinger->mTimeStats->setPresentFence(layerId, mCurrentFrameNumber, presentFence,
-                                                  refreshRate, renderRate, vote, gameMode);
-            mFlinger->mFrameTracer->traceFence(layerId, getLatchedBufferId(), mCurrentFrameNumber,
-                                               presentFence,
-                                               FrameTracer::FrameEvent::PRESENT_FENCE);
-        } else if (const auto displayId = asPhysicalDisplayId(display->getDisplayIdVariant());
-                   displayId.has_value() && mFlinger->getHwComposer().isConnected(*displayId)) {
+    if (presentFence->isValid()) {
+        mFlinger->mTimeStats->setPresentFence(layerId, mCurrentFrameNumber, presentFence,
+                                              refreshRate, renderRate, vote, gameMode);
+        mFlinger->mFrameTracer->traceFence(layerId, getLatchedBufferId(), mCurrentFrameNumber,
+                                           presentFence, FrameTracer::FrameEvent::PRESENT_FENCE);
+    } else {
+        bool isConnected =
+                displayId.has_value() && mFlinger->getHwComposer().isConnected(*displayId);
+        bool shouldCallHwc = isConnected &&
+                (!FlagManager::getInstance().bugfix_clear_present_fence_when_display_off() ||
+                 isPoweredOn);
+        if (displayId.has_value() && shouldCallHwc) {
             // The HWC doesn't support present fences, so use the present timestamp instead.
             const nsecs_t presentTimestamp =
                     mFlinger->getHwComposer().getPresentTimestamp(*displayId);
 
             const nsecs_t now = systemTime(CLOCK_MONOTONIC);
-            const nsecs_t vsyncPeriod =
-                    mFlinger->getHwComposer()
-                            .getDisplayVsyncPeriod(*displayId)
-                            .value_opt()
-                            .value_or(activeMode.modePtr->getVsyncRate().getPeriodNsecs());
+            const nsecs_t vsyncPeriod = mFlinger->getHwComposer()
+                                                .getDisplayVsyncPeriod(*displayId)
+                                                .value_opt()
+                                                .value_or(refreshRate.getPeriodNsecs());
 
-            const nsecs_t actualPresentTime = now - ((now - presentTimestamp) % vsyncPeriod);
+            const nsecs_t actualPresentTime = vsyncPeriod > 0
+                    ? (now - ((now - presentTimestamp) % vsyncPeriod))
+                    : presentTimestamp;
 
             mFlinger->mTimeStats->setPresentTime(layerId, mCurrentFrameNumber, actualPresentTime,
                                                  refreshRate, renderRate, vote, gameMode);
@@ -1594,13 +1615,6 @@ bool Layer::latchBufferImpl(bool& recomputeVisibleRegions, nsecs_t latchTime,
             recomputeVisibleRegions = true;
         }
     }
-// QTI_BEGIN: 2024-07-19: Display: sf: use correct layer stack id in smomo
-    mFlinger->mQtiSFExtnIntf->qtiSetPresentTime(qtiGetSmomoLayerStackId(), getSequence(),
-// QTI_END: 2024-07-19: Display: sf: use correct layer stack id in smomo
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-                                                mBufferInfo.mDesiredPresentTime);
-
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
     return true;
 }
 
@@ -1687,7 +1701,7 @@ void Layer::setIsSmallDirty(frontend::LayerSnapshot* snapshot) {
         return;
     }
 
-    Rect bounds = snapshot->surfaceDamage.getBounds();
+    Rect bounds = snapshot->surfaceDamage.get().getBounds();
     if (!bounds.isValid()) {
         snapshot->isSmallDirty = false;
         return;
@@ -1722,18 +1736,6 @@ nsecs_t Layer::getAcquireSignalTime() {
   return 0;
 }
 
-// QTI_BEGIN: 2024-07-19: Display: sf: use correct layer stack id in smomo
-void Layer::qtiSetSmomoLayerStackId(uint32_t id) {
-    qtiSmomoLayerStackId = id;
-// QTI_END: 2024-07-19: Display: sf: use correct layer stack id in smomo
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-}
-
-uint32_t Layer::qtiGetSmomoLayerStackId() {
-    return qtiSmomoLayerStackId;
-}
-
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
 } // namespace android
 
 #if defined(__gl_h_)

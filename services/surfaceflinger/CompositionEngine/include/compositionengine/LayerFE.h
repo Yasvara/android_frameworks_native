@@ -14,13 +14,6 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN
-/* Changes from Qualcomm Technologies, Inc. are provided under the following license:
- * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
- * SPDX-License-Identifier: BSD-3-Clause-Clear
- */
-// QTI_END
-
 #pragma once
 
 #include <optional>
@@ -142,10 +135,6 @@ public:
         // Currently latched frame number, 0 if invalid.
         uint64_t frameNumber = 0;
 
-        // Currently latched RenderCommandBuffer frameId. Likely possible to
-        // merge this with frameNumber but perhaps easier to keep it separate.
-        uint64_t renderCommandBufferFrameId = 0;
-
         // layer serial number, -1 if invalid.
         int32_t sequence = -1;
     };
@@ -188,6 +177,9 @@ public:
     // Checks if the buffer's release fence has been set
     virtual LayerFE::ReleaseFencePromiseStatus getReleaseFencePromiseStatus() = 0;
 
+    // Returns true if there's a previous buffer
+    virtual bool hasPreviousBuffer() const = 0;
+
     virtual void setReleasedBuffer(sp<GraphicBuffer> buffer) = 0;
 
     // Indicates that the picture profile request was applied to this layer.
@@ -226,14 +218,6 @@ public:
 
     virtual const gui::LayerMetadata* getMetadata() const = 0;
     virtual const gui::LayerMetadata* getRelativeMetadata() const = 0;
-// QTI_BEGIN: 2024-07-26: Display: sf: use layer id instead of unique sequence
-
-    virtual int32_t getLayerId() const = 0;
-// QTI_END: 2024-07-26: Display: sf: use layer id instead of unique sequence
-
-    // QTI_BEGIN
-    virtual vec2 getCornerRadius() const = 0;
-    // QTI_END
 };
 
 // TODO(b/121291683): Specialize std::hash<> for sp<T> so these and others can

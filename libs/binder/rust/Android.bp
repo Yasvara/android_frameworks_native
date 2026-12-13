@@ -146,7 +146,7 @@ rust_library {
         "kernel_ipc",
         "android_ndk_compat_symbols",
     ],
-    min_sdk_version: "33",
+    min_sdk_version: "Tiramisu",
     // The no_std version of libbinder_rs is enabled in a mode that
     // allows testing the no_std support of the lib and rust AIDL
     // backend. This currently has shared lib deps and enables kernel binder,
@@ -210,6 +210,7 @@ rust_library {
     host_supported: true,
     vendor_available: true,
     product_available: true,
+    ota_recovery_ramdisk_available: true,
     target: {
         darwin: {
             enabled: false,
@@ -248,7 +249,7 @@ rust_library {
         "//apex_available:platform",
         "//apex_available:anyapex",
     ],
-    min_sdk_version: "33",
+    min_sdk_version: "Tiramisu",
     features: [
         "std",
     ],
@@ -340,7 +341,7 @@ rust_bindgen {
         "//apex_available:platform",
         "//apex_available:anyapex",
     ],
-    min_sdk_version: "33",
+    min_sdk_version: "Tiramisu",
 }
 
 rust_bindgen {

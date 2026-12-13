@@ -34,10 +34,6 @@
 #include <ui/GraphicBuffer.h>
 #include <ui/Rect.h>
 
-// QTI_BEGIN: 2023-05-30: Display: sf: Consider render surface format for cache reset in unified draw
-#include "QtiExtension/QtiRenderSurfaceExtension.h"
-
-// QTI_END: 2023-05-30: Display: sf: Consider render surface format for cache reset in unified draw
 // TODO(b/129481165): remove the #pragma below and fix conversion issues
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wconversion"
@@ -70,14 +66,6 @@ RenderSurface::RenderSurface(const CompositionEngine& compositionEngine, Display
         mDisplaySurface(args.displaySurface),
         mSize(args.displayWidth, args.displayHeight),
         mMaxTextureCacheSize(args.maxTextureCacheSize) {
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-    mQtiDSExtnIntf = args.mQtiDSExtnIntf;
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-// QTI_BEGIN: 2023-05-30: Display: sf: Consider render surface format for cache reset in unified draw
-    mQtiRSExtnIntf =
-            std::make_shared<android::compositionengineextension::QtiRenderSurfaceExtension>(this);
-// QTI_END: 2023-05-30: Display: sf: Consider render surface format for cache reset in unified draw
-
     LOG_ALWAYS_FATAL_IF(!mNativeWindow);
 }
 
@@ -213,12 +201,7 @@ std::shared_ptr<renderengine::ExternalTexture> RenderSurface::dequeueBuffer(
 void RenderSurface::queueBuffer(base::unique_fd readyFence, float hdrSdrRatio) {
     auto& state = mDisplay.getState();
 
-// QTI_BEGIN: 2024-04-09: Display: sf: extensions: Fix flickers seen with FB Scaling enabled
-    bool qtiFlipClientTarget = mQtiRSExtnIntf->qtiFlipClientTarget();
-
-// QTI_END: 2024-04-09: Display: sf: extensions: Fix flickers seen with FB Scaling enabled
-    if (state.usesClientComposition || state.flipClientTarget||
-        qtiFlipClientTarget) {
+    if (state.usesClientComposition || state.flipClientTarget) {
         // hasFlipClientTargetRequest could return true even if we haven't
         // dequeued a buffer before. Try dequeueing one if we don't have a
         // buffer ready.
@@ -237,13 +220,9 @@ void RenderSurface::queueBuffer(base::unique_fd readyFence, float hdrSdrRatio) {
         if (mTexture == nullptr) {
             ALOGE("No buffer is ready for display [%s]", mDisplay.getName().c_str());
         } else {
-// QTI_BEGIN: 2024-04-09: Display: sf: extensions: Fix flickers seen with FB Scaling enabled
-            status_t result =
-                    mNativeWindow->queueBuffer(mNativeWindow.get(),
-                                               mTexture->getBuffer()->getNativeBuffer(),
-                                               qtiFlipClientTarget ? -1
-// QTI_END: 2024-04-09: Display: sf: extensions: Fix flickers seen with FB Scaling enabled
-                                                                   : dup(readyFence));
+            status_t result = mNativeWindow->queueBuffer(mNativeWindow.get(),
+                                                         mTexture->getBuffer()->getNativeBuffer(),
+                                                         dup(readyFence));
             if (result != NO_ERROR) {
                 ALOGE("Error when queueing buffer for display [%s]: %d", mDisplay.getName().c_str(),
                       result);
@@ -254,11 +233,7 @@ void RenderSurface::queueBuffer(base::unique_fd readyFence, float hdrSdrRatio) {
                 } else {
                     mNativeWindow->cancelBuffer(mNativeWindow.get(),
                                                 mTexture->getBuffer()->getNativeBuffer(),
-// QTI_BEGIN: 2024-04-09: Display: sf: extensions: Fix flickers seen with FB Scaling enabled
-                                                qtiFlipClientTarget
-                                                        ? -1
-// QTI_END: 2024-04-09: Display: sf: extensions: Fix flickers seen with FB Scaling enabled
-                                                        : dup(readyFence));
+                                                dup(readyFence));
                 }
             }
 
@@ -270,6 +245,13 @@ void RenderSurface::queueBuffer(base::unique_fd readyFence, float hdrSdrRatio) {
     if (result != NO_ERROR) {
         ALOGE("[%s] failed pushing new frame to HWC: %d", mDisplay.getName().c_str(), result);
     }
+}
+
+void RenderSurface::cancelBuffer(base::unique_fd readyFence) {
+    mNativeWindow->cancelBuffer(mNativeWindow.get(),
+                                mTexture->getBuffer()->getNativeBuffer(),
+                                dup(readyFence));
+    mTexture = nullptr;
 }
 
 void RenderSurface::onPresentDisplayCompleted() {

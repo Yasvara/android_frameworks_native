@@ -14,13 +14,6 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN
-/* Changes from Qualcomm Technologies, Inc. are provided under the following license:
- * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
- * SPDX-License-Identifier: BSD-3-Clause-Clear
- */
-// QTI_END
-
 #pragma once
 
 #include <android/gui/CachingHint.h>
@@ -64,6 +57,7 @@ public:
             compositionengine::LayerFE::ClientCompositionTargetSettings&) const;
     CompositionResult stealCompositionResult();
     ftl::Future<FenceResult> createReleaseFenceFuture() override;
+    bool hasPreviousBuffer() const override;
     void setReleaseFence(const FenceResult& releaseFence) override;
     LayerFE::ReleaseFencePromiseStatus getReleaseFencePromiseStatus() override;
     void setReleasedBuffer(sp<GraphicBuffer> buffer) override;
@@ -78,11 +72,6 @@ public:
     void setLastHwcState(const HwcLayerDebugState &state) override;
     const HwcLayerDebugState &getLastHwcState() const override;
 
-// QTI_BEGIN: 2024-07-26: Display: sf: use layer id instead of unique sequence
-    int32_t getLayerId() const override;
-// QTI_END: 2024-07-26: Display: sf: use layer id instead of unique sequence
-    vec2 getCornerRadius() const override;
-
     std::unique_ptr<surfaceflinger::frontend::LayerSnapshot> mSnapshot;
 
 private:
@@ -96,13 +85,9 @@ private:
     void prepareBufferStateClientComposition(
             compositionengine::LayerFE::LayerSettings&,
             compositionengine::LayerFE::ClientCompositionTargetSettings&) const;
-    void prepareEffectsClientComposition(
-            compositionengine::LayerFE::LayerSettings&,
-            compositionengine::LayerFE::ClientCompositionTargetSettings&) const;
 
     bool hasEffect() const {
-        return fillsColor() || drawShadows() || hasBlur() || hasBorderSettings() ||
-                hasBoxShadowSettings();
+        return drawShadows() || hasBlur() || hasBorderSettings() || hasBoxShadowSettings();
     }
     bool hasBufferOrSidebandStream() const;
 

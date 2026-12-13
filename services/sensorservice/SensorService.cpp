@@ -339,9 +339,7 @@ void SensorService::onFirstRef() {
                         hasGyroUncalibrated = true;
                         break;
                     case SENSOR_TYPE_DYNAMIC_SENSOR_META:
-                        if (sensorservice_flags::dynamic_sensor_hal_reconnect_handling()) {
-                            mDynamicMetaSensorHandle = list[i].handle;
-                        }
+                        mDynamicMetaSensorHandle = list[i].handle;
                       break;
                     case SENSOR_TYPE_GRAVITY:
                     case SENSOR_TYPE_LINEAR_ACCELERATION:
@@ -575,27 +573,24 @@ bool SensorService::registerVirtualSensor(std::shared_ptr<SensorInterface> s, bo
 
 SensorService::~SensorService() {
     ALOGI("SensorService destructor starting");
-    if (android::hardware::flags::suspend_sensor_event_delivery_on_frozen_pid()) {
-
-        std::vector<sp<hardware::sensor::ISensorClientListener>> listenersToUnregister;
-        {
-            Mutex::Autolock _l(mBinderStateRecipientsLock);
-            listenersToUnregister.reserve(mBinderStateRecipients.size());
-            for (const auto& pair : mBinderStateRecipients) {
-                listenersToUnregister.push_back(pair.first);
-            }
+    std::vector<sp<IBinder>> bindersToUnregister;
+    {
+        Mutex::Autolock _l(mBinderStateRecipientsLock);
+        bindersToUnregister.reserve(mBinderStateRecipients.size());
+        for (const auto& pair : mBinderStateRecipients) {
+            bindersToUnregister.push_back(pair.first);
         }
+    }
 
-        if (!listenersToUnregister.empty()) {
-            ALOGI("Unregistering %zu client listeners during shutdown.",
-                  listenersToUnregister.size());
-            for (const auto& listener : listenersToUnregister) {
-                // unregisterClientListener locks mStateLock internally, but it's fine as
-                // the destructor does not hold the lock in this loop.
-                unregisterClientListener(listener);
-            }
-            ALOGI("Finished unregistering all client listeners.");
+    if (!bindersToUnregister.empty()) {
+        ALOGI("Unregistering %zu client listeners during shutdown.",
+              bindersToUnregister.size());
+        for (const auto& binder : bindersToUnregister) {
+            // unregisterClientListener locks mStateLock internally, but it's fine as
+            // the destructor does not hold the lock in this loop.
+            unregisterClientListener(binder);
         }
+        ALOGI("Finished unregistering all client listeners.");
     }
 
     for (auto && entry : mRecentEvent) {
@@ -710,7 +705,7 @@ status_t SensorService::dump(int fd, const Vector<String16>& args) {
             }
             result.appendFormat("Sensor Privacy: %s\n",
                     mSensorPrivacyPolicy->isSensorPrivacyEnabled() ? "enabled" : "disabled");
-            if (android::hardware::flags::suspend_sensor_event_delivery_on_frozen_pid()) {
+            {
                 Mutex::Autolock _l(mBinderStateRecipientsLock);
                 result.appendFormat("\n--- Client Listeners (%zu registered) ---\n",
                                     mBinderStateRecipients.size());
@@ -1147,26 +1142,24 @@ void SensorService::disconnectDynamicSensor(
 }
 
 void SensorService::handleDeviceReconnection(SensorDevice& device) {
-    if (sensorservice_flags::dynamic_sensor_hal_reconnect_handling()) {
-        const std::vector<sp<SensorEventConnection>> activeConnections =
-                mConnectionHolder.lock(mLock).getActiveConnections();
+    const std::vector<sp<SensorEventConnection>> activeConnections =
+            mConnectionHolder.lock(mLock).getActiveConnections();
 
-        for (int32_t handle : device.getDynamicSensorHandles()) {
-            if (mDynamicMetaSensorHandle.has_value()) {
-                // Sending one event at a time to prevent the number of handle is more than the
-                // buffer can hold.
-                mSensorEventBuffer[0].type = SENSOR_TYPE_DYNAMIC_SENSOR_META;
-                mSensorEventBuffer[0].sensor = *mDynamicMetaSensorHandle;
-                mSensorEventBuffer[0].dynamic_sensor_meta.connected = false;
-                mSensorEventBuffer[0].dynamic_sensor_meta.handle = handle;
-                mMapFlushEventsToConnections[0] = nullptr;
+    for (int32_t handle : device.getDynamicSensorHandles()) {
+        if (mDynamicMetaSensorHandle.has_value()) {
+            // Sending one event at a time to prevent the number of handle is more than the
+            // buffer can hold.
+            mSensorEventBuffer[0].type = SENSOR_TYPE_DYNAMIC_SENSOR_META;
+            mSensorEventBuffer[0].sensor = *mDynamicMetaSensorHandle;
+            mSensorEventBuffer[0].dynamic_sensor_meta.connected = false;
+            mSensorEventBuffer[0].dynamic_sensor_meta.handle = handle;
+            mMapFlushEventsToConnections[0] = nullptr;
 
-                disconnectDynamicSensor(handle, activeConnections);
-                sendEventsToAllClients(activeConnections, 1);
-            } else {
-                ALOGE("Failed to find mDynamicMetaSensorHandle during init.");
-                break;
-            }
+            disconnectDynamicSensor(handle, activeConnections);
+            sendEventsToAllClients(activeConnections, 1);
+        } else {
+            ALOGE("Failed to find mDynamicMetaSensorHandle during init.");
+            break;
         }
     }
     device.reconnect();
@@ -1921,9 +1914,6 @@ int SensorService::setOperationParameter(
 }
 
 void SensorService::ClientStateRecipient::binderDied(const wp<IBinder>& /*who*/) {
-    if (!android::hardware::flags::suspend_sensor_event_delivery_on_frozen_pid()) {
-        return;
-    }
     sp<SensorService> service = mService.promote();
     if (service != nullptr) {
         service->onClientDied(mListener);
@@ -1933,9 +1923,6 @@ void SensorService::ClientStateRecipient::binderDied(const wp<IBinder>& /*who*/)
 }
 
 void SensorService::ClientStateRecipient::onStateChanged(const wp<IBinder>& /*who*/, State state) {
-    if (!android::hardware::flags::suspend_sensor_event_delivery_on_frozen_pid()) {
-        return;
-    }
     bool isFrozen = (state == IBinder::FrozenStateChangeCallback::State::FROZEN);
 
     Mutex::Autolock _l(mFrozenStateLock);
@@ -1955,9 +1942,6 @@ void SensorService::ClientStateRecipient::onStateChanged(const wp<IBinder>& /*wh
 }
 
 void SensorService::onClientFrozenStateChange(pid_t pid, bool isFrozen) {
-    if (!android::hardware::flags::suspend_sensor_event_delivery_on_frozen_pid()) {
-        return;
-    }
     SensorDevice& dev(SensorDevice::getInstance());
     std::vector<void*> connectionIdents;
 
@@ -1970,65 +1954,11 @@ void SensorService::onClientFrozenStateChange(pid_t pid, bool isFrozen) {
 }
 
 void SensorService::onClientDied(const sp<hardware::sensor::ISensorClientListener>& listener) {
-    if (!android::hardware::flags::suspend_sensor_event_delivery_on_frozen_pid()) {
-        return;
-    }
-    unregisterClientListener(listener);
+    unregisterClientListener(IInterface::asBinder(listener));
 }
 
 status_t SensorService::registerClientListener(
         const sp<android::hardware::sensor::ISensorClientListener>& listener) {
-    if (!android::hardware::flags::suspend_sensor_event_delivery_on_frozen_pid()) {
-        return INVALID_OPERATION;
-    }
-    if (listener == nullptr) {
-        return BAD_VALUE;
-    }
-
-    pid_t pid = IPCThreadState::self()->getCallingPid();
-    uid_t uid = IPCThreadState::self()->getCallingUid();
-
-    Mutex::Autolock _l(mBinderStateRecipientsLock);
-
-    if (mBinderStateRecipients.count(listener)) {
-        ALOGW("Listener already registered (pid=%d, uid=%d). Ignoring duplicate registration.", pid,
-              uid);
-        return ALREADY_EXISTS;
-    }
-
-    sp<ClientStateRecipient> recipient = new ClientStateRecipient(this, listener, pid, uid);
-    sp<IBinder> binder = IInterface::asBinder(listener);
-
-    status_t err = binder->linkToDeath(recipient);
-    if (err != OK) {
-        ALOGW("Failed to linkToDeath for listener (pid=%d, uid=%d), error=%d. "
-              "Aborting registration.",
-              pid, uid, err);
-        return err;
-    }
-
-    status_t frozenErr = binder->addFrozenStateChangeCallback(recipient);
-    if (frozenErr != OK) {
-        // Frozen-state notifications are optional on older kernels.
-        ALOGE_IF(frozenErr != INVALID_OPERATION,
-                 "Failed to addFrozenStateChangeCallback (pid=%d, uid=%d), error=%d. "
-                 "Cleaning up linkToDeath and aborting registration.",
-                 pid, uid, frozenErr);
-        binder->unlinkToDeath(recipient); // Rollback linkToDeath
-        return frozenErr;
-    }
-
-    mBinderStateRecipients[listener] = recipient;
-
-    return OK;
-}
-
-status_t SensorService::unregisterClientListener(
-        const sp<android::hardware::sensor::ISensorClientListener>& listener) {
-    if (!android::hardware::flags::suspend_sensor_event_delivery_on_frozen_pid()) {
-        return UNKNOWN_TRANSACTION;
-    }
-
     if (listener == nullptr) {
         return BAD_VALUE;
     }
@@ -2038,11 +1968,56 @@ status_t SensorService::unregisterClientListener(
         return BAD_VALUE;
     }
 
+    pid_t pid = IPCThreadState::self()->getCallingPid();
+    uid_t uid = IPCThreadState::self()->getCallingUid();
+
+    sp<ClientStateRecipient> recipient;
+    {
+        Mutex::Autolock _l(mBinderStateRecipientsLock);
+        if (mBinderStateRecipients.contains(binder)) {
+            ALOGW("Listener already registered (pid=%d, uid=%d). Ignoring duplicate "
+                  "registration.", pid, uid);
+            return ALREADY_EXISTS;
+        }
+        recipient = new ClientStateRecipient(this, listener, pid, uid);
+        mBinderStateRecipients[binder] = recipient;
+    }
+
+    // Set the frozen state change callback first, because after linkToDeath is setup, removing it
+    // can happen at any time from the death notification, which could lead to a race between
+    // add/removeFrozenStateChangeCallback()
+    status_t frozenErr = binder->addFrozenStateChangeCallback(recipient);
+    if (frozenErr != OK) {
+        // Frozen-state notifications are optional on older kernels.
+        ALOGE_IF(frozenErr != INVALID_OPERATION,
+                 "Failed to addFrozenStateChangeCallback (pid=%d, uid=%d), error=%d. Aborting "
+                 "registration.",
+                 pid, uid, frozenErr);
+        unregisterClientListener(binder);
+        return frozenErr;
+    }
+
+    status_t err = binder->linkToDeath(recipient);
+    if (err != OK) {
+        ALOGW("Failed to linkToDeath for listener (pid=%d, uid=%d), error=%d. Aborting "
+              "registration.", pid, uid, err);
+        unregisterClientListener(binder);
+        return err;
+    }
+
+    return OK;
+}
+
+status_t SensorService::unregisterClientListener(const sp<IBinder>& binder) {
+    if (binder == nullptr) {
+        return BAD_VALUE;
+    }
+
     sp<ClientStateRecipient> recipient;
     {
         Mutex::Autolock _l(mBinderStateRecipientsLock);
 
-        auto it = mBinderStateRecipients.find(listener);
+        auto it = mBinderStateRecipients.find(binder);
         if (it != mBinderStateRecipients.end()) {
             recipient = it->second;
             mBinderStateRecipients.erase(it);

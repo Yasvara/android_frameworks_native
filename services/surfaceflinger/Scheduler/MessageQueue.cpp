@@ -14,22 +14,15 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-/* Changes from Qualcomm Innovation Center are provided under the following license:
- *
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
- * SPDX-License-Identifier: BSD-3-Clause-Clear
- */
-
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
 #define ATRACE_TAG ATRACE_TAG_GRAPHICS
 
 #include <binder/IPCThreadState.h>
+#include <common/FlagManager.h>
+#include <common/trace.h>
+#include <scheduler/interface/ICompositor.h>
 #include <utils/Log.h>
 #include <utils/Timers.h>
 #include <utils/threads.h>
-
-#include <scheduler/interface/ICompositor.h>
 
 #include "EventThread.h"
 #include "FrameTimeline.h"
@@ -54,14 +47,6 @@ void MessageQueue::Handler::handleMessage(const Message&) {
     mQueue.onFrameSignal(mQueue.mCompositor, mVsyncId, mExpectedVsyncTime);
 }
 
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-void MessageQueue::Handler::qtiDispatchFrameImmed() {
-    if (!mFramePending.exchange(true)) {
-        mQueue.mLooper->sendMessage(sp<MessageHandler>::fromExisting(this), Message());
-    }
-}
-
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
 MessageQueue::MessageQueue(ICompositor& compositor)
       : MessageQueue(compositor, sp<Handler>::make(*this)) {}
 
@@ -191,6 +176,10 @@ void MessageQueue::postMessageDelayed(sp<MessageHandler>&& handler, nsecs_t upti
     mLooper->sendMessageDelayed(uptimeDelay, handler, Message());
 }
 
+void MessageQueue::cancelMessage(const sp<MessageHandler>& handler) {
+    mLooper->removeMessages(handler);
+}
+
 void MessageQueue::scheduleConfigure() {
     struct ConfigureHandler : MessageHandler {
         explicit ConfigureHandler(ICompositor& compositor) : compositor(compositor) {}
@@ -226,15 +215,6 @@ std::optional<scheduler::ScheduleResult> MessageQueue::getScheduledFrameResult()
     return std::nullopt;
 }
 
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-void MessageQueue::qtiScheduleFrameImmed() {
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-    SFTRACE_CALL();
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-    mHandler->qtiDispatchFrameImmed();
-}
-
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
 void MessageQueue::scheduleImmediateFrame() {
     mHandler->dispatchFrame(VsyncId(), TimePoint::now());
 }

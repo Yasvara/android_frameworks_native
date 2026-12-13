@@ -14,14 +14,6 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2024-02-29: Display: gui: set buffer dequeue duration in buffer private meta data
-/* Changes from Qualcomm Innovation Center are provided under the following license:
- *
- * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
- * SPDX-License-Identifier: BSD-3-Clause-Clear
- */
-
-// QTI_END: 2024-02-29: Display: gui: set buffer dequeue duration in buffer private meta data
 #ifndef ANDROID_GUI_SURFACE_H
 #define ANDROID_GUI_SURFACE_H
 
@@ -43,19 +35,11 @@
 #include <shared_mutex>
 #include <unordered_set>
 
-#include "../../libs/gui/QtiExtension/QtiSurfaceExtension.h"
-#include "../../libs/gui/QtiExtension/QtiSurfaceExtensionGPP.h"
 namespace android {
 
-// QTI_BEGIN: 2024-02-29: Display: gui: set buffer dequeue duration in buffer private meta data
-namespace libguiextension {
-class QtiSurfaceExtension;
-// QTI_END: 2024-02-29: Display: gui: set buffer dequeue duration in buffer private meta data
-// QTI_BEGIN: 2024-06-26: Video: gui: Introduce QTI Extensions in AOSP for Game Post Processing.
-class QtiSurfaceExtensionGPP;
-// QTI_END: 2024-06-26: Video: gui: Introduce QTI Extensions in AOSP for Game Post Processing.
-}
+class BLASTBufferQueue;
 class GraphicBuffer;
+class SurfaceRemoteBBQTest;
 
 #ifndef NO_BINDER
 namespace hardware {
@@ -71,16 +55,18 @@ struct IGraphicBufferProducer;
 
 namespace gui {
 class FrameTimelineInfo;
+class IBLASTBufferQueue;
 class ISurfaceComposer;
 } // namespace gui
+
+namespace view {
+class Surface;
+} // namespace view
 
 class ISurfaceComposer;
 
 using gui::FrameTimelineInfo;
 
-/* This is the same as ProducerListener except that onBuffersDiscarded is
- * called with a vector of graphic buffers instead of buffer slots.
- */
 class SurfaceListener : public virtual RefBase
 {
 public:
@@ -90,12 +76,14 @@ public:
     virtual void onBufferReleased() = 0;
     virtual bool needsReleaseNotify() = 0;
 
-    virtual void onBuffersDiscarded(const std::vector<sp<GraphicBuffer>>& buffers) = 0;
+    // The size of `bufferIds` could be more than the size of `buffers`.
+    // That typically happens when a `dequeueBuffer`/`attachBuffer` reuses a
+    // buffer slot after the previous buffer for that slot is freed.
+    virtual void onBuffersDiscarded(const std::vector<sp<GraphicBuffer>>& buffers,
+                                    const std::vector<uint64_t>& bufferIds) = 0;
     virtual void onBufferDetached(uint64_t bufferId) = 0;
-#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_CONSUMER_ATTACH_CALLBACK)
     virtual void onBufferAttached() {}
     virtual bool needsAttachNotify() { return false; }
-#endif
 
     // Called if this Surface is connected to a remote implementation and it
     // dies or becomes unavailable.
@@ -111,7 +99,8 @@ public:
     virtual ~StubSurfaceListener() {}
     virtual void onBufferReleased() override {}
     virtual bool needsReleaseNotify() { return false; }
-    virtual void onBuffersDiscarded(const std::vector<sp<GraphicBuffer>>& /*buffers*/) override {}
+    virtual void onBuffersDiscarded(const std::vector<sp<GraphicBuffer>>& /*buffers*/,
+                                    const std::vector<uint64_t>& /*bufferIds*/) override {}
     virtual void onBufferDetached(uint64_t /*bufferId*/) override {}
 };
 
@@ -130,6 +119,7 @@ struct SurfaceQueueBufferInput {
     int64_t timestamp = 0;
     int isAutoTimestamp = 0;
     bool getFrameTimestamps = false;
+    bool isDroppable = false;
 
     std::optional<PictureProfileHandle> pictureProfileHandle;
 };
@@ -208,8 +198,14 @@ public:
      * for surfaces created by the BlastBufferQueue whose IGBP is created on the
      * client and cannot be verified in SF.
      */
-    explicit Surface(const sp<IGraphicBufferProducer>& bufferProducer, bool controlledByApp = false,
-                     const sp<IBinder>& surfaceControlHandle = nullptr);
+    explicit Surface(
+            const sp<IGraphicBufferProducer>& bufferProducer, bool controlledByApp = false,
+            const sp<IBinder>& surfaceControlHandle = nullptr,
+            std::optional<IGraphicBufferProducer::SurfaceConfig> surfaceConfig = std::nullopt);
+
+    static sp<Surface> create(const sp<IGraphicBufferProducer>& bufferProducer,
+                              bool controlledByApp = false,
+                              const sp<IBinder>& surfaceControlHandle = nullptr);
 
     /*
      * Get the underlying Surface from the given ANativeWindow.
@@ -405,6 +401,8 @@ public:
 protected:
     virtual ~Surface();
 
+    static void setForceRemoteBBQForTest(bool force);
+
 #ifndef NO_BINDER
     // Virtual for testing.
     virtual sp<ISurfaceComposer> composerService() const;
@@ -413,6 +411,8 @@ protected:
     virtual nsecs_t now() const;
 
 private:
+    static bool sForceRemoteBBQForTest;
+
     // can't be copied
     Surface& operator = (const Surface& rhs);
     Surface(const Surface& rhs);
@@ -504,7 +504,11 @@ private:
     int dispatchKeepUserDimensionsFit(va_list args);
 
 protected:
-    virtual int dequeueBuffer(sp<GraphicBuffer>* buffer, int* fenceFd);
+    // ANativeWindow entry point. The caller only receives a raw pointer, so the Surface keeps the
+    // buffer alive (in its slot, or in mLeakedBuffers after a disconnect) until it is queued,
+    // cancelled or detached. Callers that want to own the reference use
+    // dequeueBuffer(sp<GraphicBuffer>*, sp<Fence>*).
+    virtual int dequeueBufferForANativeWindow(GraphicBuffer** outBuffer, int* fenceFd);
     virtual int perform(int operation, va_list args);
     virtual int setSwapInterval(int interval);
 
@@ -532,6 +536,7 @@ public:
     virtual int setAutoPrerotation(bool autoPrerotation);
     virtual int setBuffersDimensions(uint32_t width, uint32_t height);
     virtual int setLegacyBufferDrop(bool legacyBufferDrop);
+    virtual void setAllowBufferDropping(bool allow);
     virtual int lock(ANativeWindow_Buffer* outBuffer, ARect* inOutDirtyBounds);
     virtual int unlockAndPost();
     virtual int query(int what, int* value) const;
@@ -626,7 +631,8 @@ protected:
             mSurfaceListener->onBufferDetached(bufferId);
         }
 
-        virtual void onBuffersDiscarded(const std::vector<int32_t>& slots) override;
+        virtual void onBuffersDiscarded(const std::vector<int32_t>& slots,
+                                        const std::vector<uint64_t>& bufferIds) override;
 
         virtual void onBufferAcquired(uint64_t bufferId, uint64_t frameNumber) override;
 
@@ -640,11 +646,10 @@ protected:
 
         void setOnAcquiredCallback(ANativeWindow_OnAcquiredCallback onAcquiredCallback, void* data);
 
-#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_CONSUMER_ATTACH_CALLBACK)
         virtual void onBufferAttached() override { mSurfaceListener->onBufferAttached(); }
 
         virtual bool needsAttachNotify() override { return mSurfaceListener->needsAttachNotify(); }
-#endif
+
     private:
         wp<Surface> mParent;
         sp<SurfaceListener> mSurfaceListener;
@@ -671,6 +676,8 @@ protected:
         wp<SurfaceListener> mSurfaceListener;
     };
     friend class ProducerDeathListenerProxy;
+    friend class SurfaceRemoteBBQTest;
+    friend class view::Surface;
 
     void querySupportedTimestampsLocked() const;
 
@@ -703,6 +710,17 @@ protected:
                              const SurfaceQueueBufferInput* maybeInput,
                              SurfaceQueueBufferOutput* output) EXCLUDES(mMutex);
 
+    // Shared implementation of the ANativeWindow and sp<GraphicBuffer> dequeue entry points.
+    // |callerOwnsReference| is recorded on the slot, under mMutex, together with marking the slot
+    // dequeued. See BufferSlot::callerOwnsReference.
+    int dequeueBufferImpl(sp<GraphicBuffer>* buffer, int* fenceFd, bool callerOwnsReference)
+            EXCLUDES(mMutex);
+
+    // Called from the post-disconnect early-out in queue/cancel/detach. Returns true if |buffer|
+    // was dequeued through the sp<GraphicBuffer> API and was still outstanding when the Surface
+    // disconnected, and forgets it.
+    bool takeDisconnectedOwnedBufferLocked(const sp<GraphicBuffer>& buffer) REQUIRES(mMutex);
+
     // For easing in adoption of gralloc4 metadata by vendor components, as well as for supporting
     // the public ANativeWindow api, allow setting relevant metadata when queueing a buffer through
     // a native window
@@ -711,7 +729,7 @@ protected:
             const IGraphicBufferProducer::QueueBufferInput& queueBufferInput);
 
     void onBufferQueuedLocked(int slot, const sp<Fence>& fence,
-                              const IGraphicBufferProducer::QueueBufferOutput& output)
+                              const IGraphicBufferProducer::QueueBufferOutput& output, bool reused)
             REQUIRES(mMutex);
 
     struct BufferSlot {
@@ -720,18 +738,21 @@ protected:
         // This buffer/slot was dequeued when the underlying IGBP sent a RELEASE_ALL_BUFFERS flag,
         // and we must release this buffer on detach/cancel/queue.
         bool requiresFreeOnReturn = false;
+        // The buffer was handed out through the sp<GraphicBuffer> API, so the caller owns a strong
+        // reference and the Surface does not need to keep one across a disconnect. False for the
+        // ANativeWindow hooks, batch dequeue and attach, which give the caller a raw pointer.
+        bool callerOwnsReference = false;
     };
 
-// QTI_BEGIN: 2024-04-07: Display: gui: use mapper5 for setting vendor metadata.
-    friend class libguiextension::QtiSurfaceExtension;
-    libguiextension::QtiSurfaceExtension* mQtiSurfaceExtn = nullptr;
-
-// QTI_END: 2024-04-07: Display: gui: use mapper5 for setting vendor metadata.
     // mSurfaceTexture is the interface to the surface texture server. All
     // operations on the surface texture client ultimately translate into
     // interactions with the server using this interface.
     // TODO: rename to mBufferProducer
     sp<IGraphicBufferProducer> mGraphicBufferProducer;
+
+    // The unique ID of the IGBP, unless we have a local BBQ, in which case this is the unique ID
+    // of the host BBQ
+    uint64_t mUniqueId = 0;
 
     // mSurfaceDeathListener gets registered as mGraphicBufferProducer's
     // DeathRecipient when SurfaceListener::needsDeathNotify returns true and
@@ -756,6 +777,13 @@ protected:
     // The contract for ANW's dequeue implies that a reference is held onto these until they're
     // given back to the Surface via queue or cancel.
     std::unordered_set<sp<GraphicBuffer>, BufferHash> mLeakedBuffers;
+
+    // IDs of buffers that were dequeued through the sp<GraphicBuffer> API and were still
+    // outstanding at the time of a disconnection. The caller owns a reference to these, so the
+    // Surface does not keep one (see BufferSlot::callerOwnsReference), but it still needs to
+    // recognize them when they are queued/cancelled/detached after the disconnect so that those
+    // calls behave the same way as for mLeakedBuffers.
+    std::unordered_set<uint64_t> mDisconnectedOwnedBufferIds;
 
     // mReqWidth is the buffer width that will be requested at the next dequeue
     // operation. It is initialized to 1.
@@ -942,20 +970,28 @@ protected:
     // is currently dequeued then it won't be flushed and won't be returned
     // in outBuffers.
     status_t getAndFlushBuffersFromSlots(const std::vector<int32_t>& slots,
-            std::vector<sp<GraphicBuffer>>* outBuffers);
+                                         std::vector<sp<GraphicBuffer>>* outBuffers);
 
     // Buffers that are successfully dequeued/attached and handed to clients
     std::unordered_set<int> mDequeuedSlots;
 
-    friend class libguiextension::QtiSurfaceExtensionGPP;
-// QTI_BEGIN: 2024-06-26: Video: gui: Introduce QTI Extensions in AOSP for Game Post Processing.
-    std::shared_ptr<libguiextension::QtiSurfaceExtensionGPP> mQtiSurfaceGPPExtn = nullptr;
-// QTI_END: 2024-06-26: Video: gui: Introduce QTI Extensions in AOSP for Game Post Processing.
+    // Buffers that are currently being queued to the producer
+    std::unordered_set<int> mQueueInProgressSlots;
 
     // Indicates whether this surface holds the mouse cursor, and subsequently determines whether
     // the GRALLOC_USAGE_CURSOR usage flag should be set on the buffer created when this surface is
     // locked.
     bool mIsForCursor = false;
+
+#ifndef NO_BINDER
+    sp<BLASTBufferQueue> mLocalBLASTBufferQueue = nullptr;
+    sp<gui::IBLASTBufferQueue> mHostBLASTBufferQueue = nullptr;
+
+    // Store the IGraphicBufferProducer and SurfaceControl handle initially received when setting
+    // up a local BLASTBufferQueue in case we need to forward them when parceling a view::Surface
+    sp<IGraphicBufferProducer> mHostIGraphicBufferProducer = nullptr;
+    sp<IBinder> mHostSurfaceControlHandle = nullptr;
+#endif
 
     mutable std::mutex mDebugMutex;
     String8 mDebugName GUARDED_BY(mDebugMutex) = String8("not-connected");
@@ -963,8 +999,13 @@ protected:
 
     // The frame id of the last frame replaced by bufferQueueProducer::queueBuffer
     std::optional<uint64_t> mLastReplacedFrameId;
+
+    // Indicates whether the Surface should allow buffers to be dropped by the
+    // BufferQueue when the queue is full. This is used by getQueueBufferInputLocked
+    // to set the isDroppable flag on the QueueBufferInput.
+    bool mAllowBufferDropping = false;
 };
 
 } // namespace android
 
-#endif  // ANDROID_GUI_SURFACE_H
+#endif // ANDROID_GUI_SURFACE_H

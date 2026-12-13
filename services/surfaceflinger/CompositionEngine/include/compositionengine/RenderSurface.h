@@ -30,18 +30,6 @@ namespace android {
 
 class GraphicBuffer;
 
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-namespace surfaceflingerextension {
-class QtiDisplaySurfaceExtensionIntf;
-}
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-// QTI_BEGIN: 2023-05-30: Display: sf: Consider render surface format for cache reset in unified draw
-
-namespace compositionengineextension {
-class QtiRenderSurfaceExtension;
-}
-// QTI_END: 2023-05-30: Display: sf: Consider render surface format for cache reset in unified draw
-
 namespace compositionengine {
 
 /**
@@ -100,6 +88,7 @@ public:
     // which will fire when the buffer is ready for consumption.
     virtual void queueBuffer(base::unique_fd readyFence, float hdrSdrRatio) = 0;
 
+    virtual void cancelBuffer(base::unique_fd readyFence) = 0;
     // Called after the HWC calls are made to present the display
     virtual void onPresentDisplayCompleted() = 0;
 
@@ -108,24 +97,6 @@ public:
 
     // Returns true if the render surface supports client composition prediction.
     virtual bool supportsCompositionStrategyPrediction() const = 0;
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-    // TODO - check if we really need this here
-#ifdef QTI_DISPLAY_EXTENSION
-    virtual android::surfaceflingerextension::QtiDisplaySurfaceExtensionIntf*
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-// QTI_BEGIN: 2023-05-30: Display: sf: Consider render surface format for cache reset in unified draw
-    qtiGetDisplaySurfaceExtension() {
-        return nullptr;
-    }
-
-    virtual std::shared_ptr<android::compositionengineextension::QtiRenderSurfaceExtension>
-    qtiGetRenderSurfaceExtension() {
-        return nullptr;
-    }
-// QTI_END: 2023-05-30: Display: sf: Consider render surface format for cache reset in unified draw
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-#endif
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
 };
 
 } // namespace compositionengine

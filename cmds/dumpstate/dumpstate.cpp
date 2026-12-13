@@ -32,7 +32,6 @@
 #include <android/hidl/manager/1.2/IServiceManager.h>
 #include <android/os/IIncidentCompanion.h>
 #include <android_app_admin_flags.h>
-#include <android_os.h>
 #include <android_tracing.h>
 #include <binder/IServiceManager.h>
 #include <cutils/multiuser.h>
@@ -140,11 +139,6 @@ static const int TRACE_DUMP_TIMEOUT_MS = 10000; // 10 seconds
 /* Most simple commands have 10 as timeout, so 5 is a good estimate */
 static const int32_t WEIGHT_FILE = 5;
 
-// QTI_BEGIN: 2023-09-13: Frameworks: Disabled critical CPU related information from bugreport.
-//CRITICAL_CPU_INFO_DISABLE used to disable writing critical CPU information into bugreport.
-bool CRITICAL_CPU_INFO_DISABLE = false;
-
-// QTI_END: 2023-09-13: Frameworks: Disabled critical CPU related information from bugreport.
 // TODO: temporary variables and functions used during C++ refactoring
 static Dumpstate& ds = Dumpstate::GetInstance();
 static int RunCommand(const std::string& title, const std::vector<std::string>& full_command,
@@ -1340,12 +1334,6 @@ static Dumpstate::RunStatus RunDumpsysTextByPriority(const std::string& title, i
         RETURN_IF_USER_DENIED_CONSENT();
         std::string path(title);
         path.append(" - ").append(String8(service).c_str());
-// QTI_BEGIN: 2023-09-13: Frameworks: Disabled critical CPU related information from bugreport.
-        if (CRITICAL_CPU_INFO_DISABLE && service.contains(u"cpu_monitor")) {
-            MYLOGI("%s service information is disabled from bugreport",path.c_str());
-            continue;
-        }
-// QTI_END: 2023-09-13: Frameworks: Disabled critical CPU related information from bugreport.
         size_t bytes_written = 0;
         if (PropertiesHelper::IsDryRun()) {
              dumpsys.writeDumpHeader(STDOUT_FILENO, service, priority);
@@ -1793,13 +1781,8 @@ Dumpstate::RunStatus Dumpstate::dumpstate() {
     DumpFile("BUDDYINFO", "/proc/buddyinfo");
     DumpFile("MGLRU", "/sys/kernel/mm/lru_gen/enabled");
     DumpExternalFragmentationInfo();
-// QTI_BEGIN: 2023-09-13: Frameworks: Disabled critical CPU related information from bugreport.
-    if (!CRITICAL_CPU_INFO_DISABLE) {
-        DumpFile("KERNEL CPUFREQ", "/sys/devices/system/cpu/cpu0/cpufreq/stats/time_in_state");
-    } else {
-        MYLOGI("KERNEL CPUFREQ information is disabled from bugreport");
-    }
-// QTI_END: 2023-09-13: Frameworks: Disabled critical CPU related information from bugreport.
+
+    DumpFile("KERNEL CPUFREQ", "/sys/devices/system/cpu/cpu0/cpufreq/stats/time_in_state");
 
     RunCommand("PROCESSES AND THREADS",
                {"ps", "-A", "-T", "-Z", "-O", "pri,nice,rtprio,sched,pcy,time"});
@@ -1915,6 +1898,9 @@ Dumpstate::RunStatus Dumpstate::dumpstate() {
     DumpFile("BINDER TRANSACTIONS", binder_transactions_path);
     DumpFile("BINDER STATS", binder_logs_dir + "/stats");
     DumpFile("BINDER STATE", binder_state_path);
+
+    RunDumpsys("BINDER STATS CONSUMER (TOP 8 BINDER SPAM)", {"binder_stats_consumer"},
+               CommandOptions::WithTimeout(10).Build());
 
     ds.AddDir(SNAPSHOTCTL_LOG_DIR, false);
 
@@ -2833,8 +2819,7 @@ static bool PrepareToWriteToFile() {
     }
 
     if (ds.options_->do_screenshot) {
-        if (android::os::bugreport_multi_display_screenshot_enabled() &&
-            ds.options_->multi_display_screenshot) {
+        if (ds.options_->multi_display_screenshot) {
             ds.screenshot_path_ =
                 ds.GetPath(ds.CalledByApi() ? "-screenshots-zip.tmp" : "-screenshots.zip");
 
@@ -3100,11 +3085,6 @@ Dumpstate::InitializeStatus Dumpstate::Initialize() {
 
     /* gets the sequential id */
     uint32_t last_id = android::base::GetIntProperty(PROPERTY_LAST_ID, 0);
-// QTI_BEGIN: 2023-09-13: Frameworks: Disabled critical CPU related information from bugreport.
-    if (android::base::GetProperty("vendor.sys.bugreport.cpuinfo.disable", "") == "1"){
-        CRITICAL_CPU_INFO_DISABLE = true;
-    }
-// QTI_END: 2023-09-13: Frameworks: Disabled critical CPU related information from bugreport.
     id_ = ++last_id;
     android::base::SetProperty(PROPERTY_LAST_ID, std::to_string(last_id));
 
@@ -4770,8 +4750,7 @@ void Dumpstate::UpdateProgress(int32_t delta_sec) {
 }
 
 void Dumpstate::TakeScreenshot(const std::string& path) {
-    if (android::os::bugreport_multi_display_screenshot_enabled() &&
-        ds.options_->multi_display_screenshot) {
+    if (ds.options_->multi_display_screenshot) {
         TakeMultiDisplayScreenshots(path);
     } else {
         TakeSingleDisplayScreenshot(path);

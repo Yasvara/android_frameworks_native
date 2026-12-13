@@ -14,14 +14,6 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-/* Changes from Qualcomm Innovation Center are provided under the following license:
- *
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
- * SPDX-License-Identifier: BSD-3-Clause-Clear
- */
-
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
 // TODO(b/129481165): remove the #pragma below and fix conversion issues
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wconversion"
@@ -42,11 +34,8 @@
 #include "DisplayHardware/HWComposer.h"
 #include "LegacyVirtualDisplaySurface.h"
 #include "SurfaceFlinger.h"
+#include "common/FlagManager.h"
 
-// QTI_BEGIN: 2023-02-26: Display: AidlComposerHal: Add support for QtiComposer3Client
-#include "../QtiExtension/QtiSurfaceFlingerExtensionFactory.h"
-
-// QTI_END: 2023-02-26: Display: AidlComposerHal: Add support for QtiComposer3Client
 #define VDS_LOGE(msg, ...) ALOGE("[%s] " msg, mDisplayName.c_str(), ##__VA_ARGS__)
 #define VDS_LOGW_IF(cond, msg, ...) ALOGW_IF(cond, "[%s] " msg, mDisplayName.c_str(), ##__VA_ARGS__)
 #define VDS_LOGV(msg, ...) ALOGV("[%s] " msg, mDisplayName.c_str(), ##__VA_ARGS__)
@@ -60,7 +49,7 @@ namespace android {
 LegacyVirtualDisplaySurface::LegacyVirtualDisplaySurface(HWComposer& hwc,
                                                          VirtualDisplayIdVariant virtualIdVariant,
                                                          const sp<Surface>& sink,
-                                                         const std::string& name, bool qtiSecure)
+                                                         const std::string& name)
       : ConsumerBase(),
         mHwc(hwc),
         mVirtualIdVariant(virtualIdVariant),
@@ -79,9 +68,6 @@ LegacyVirtualDisplaySurface::LegacyVirtualDisplaySurface(HWComposer& hwc,
         mOutputFence(Fence::NO_FENCE),
         mFbProducerSlot(BufferQueue::INVALID_BUFFER_SLOT),
         mOutputProducerSlot(BufferQueue::INVALID_BUFFER_SLOT),
-// QTI_BEGIN: 2025-06-29: Display: sf: Add FBT WCG blending space support for WFD am: d8cd658cc9 am: d8cd658cc9
-        mQtiVdsDataSpace(ui::Dataspace::UNKNOWN),
-// QTI_END: 2025-06-29: Display: sf: Add FBT WCG blending space support for WFD am: d8cd658cc9 am: d8cd658cc9
         mForceHwcCopy(SurfaceFlinger::useHwcForRgbToYuv) {
     mSource[SOURCE_SINK] = sink->getIGraphicBufferProducer();
     mSource[SOURCE_SCRATCH] = mSurface->getIGraphicBufferProducer();
@@ -100,19 +86,6 @@ LegacyVirtualDisplaySurface::LegacyVirtualDisplaySurface(HWComposer& hwc,
     // on usage bits.
     int sinkUsage;
     sink->query(NATIVE_WINDOW_CONSUMER_USAGE_BITS, &sinkUsage);
-
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-    if (!mQtiDSExtnIntf) {
-        LegacyFramebufferSurface *fbs = nullptr;
-        mQtiDSExtnIntf = surfaceflingerextension::
-                qtiCreateDisplaySurfaceExtension(/* isVirtual */ true, this, qtiSecure, sinkUsage,
-                                                 /* FramebufferSurface */ fbs);
-    }
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-    mOutputUsage = mQtiDSExtnIntf->qtiSetOutputUsage();
-
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
     if (sinkUsage & (GRALLOC_USAGE_SW_READ_MASK | GRALLOC_USAGE_SW_WRITE_MASK)) {
         int sinkFormat;
         sink->query(NATIVE_WINDOW_FORMAT, &sinkFormat);
@@ -149,10 +122,6 @@ void LegacyVirtualDisplaySurface::onFirstRef() {
 
 LegacyVirtualDisplaySurface::~LegacyVirtualDisplaySurface() {
     mSource[SOURCE_SCRATCH]->disconnect(NATIVE_WINDOW_API_EGL);
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-
-    delete mQtiDSExtnIntf;
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
 }
 
 status_t LegacyVirtualDisplaySurface::beginFrame(bool mustRecompose) {
@@ -162,14 +131,6 @@ status_t LegacyVirtualDisplaySurface::beginFrame(bool mustRecompose) {
 
     mMustRecompose = mustRecompose;
 
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-    // For WFD use cases we must always set the recompose flag in order
-    // to support pause/resume functionality
-    if (mOutputUsage & GRALLOC_USAGE_HW_VIDEO_ENCODER) {
-        mMustRecompose = true;
-    }
-
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
     VDS_LOGW_IF(mDebugState != DebugState::Idle, "Unexpected %s in %s state", __func__,
                 ftl::enum_string(mDebugState).c_str());
     mDebugState = DebugState::Begun;
@@ -206,10 +167,7 @@ status_t LegacyVirtualDisplaySurface::prepareFrame(CompositionType compositionTy
     }
 
     if (mCompositionType != CompositionType::Gpu &&
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-        (mOutputFormat != mDefaultOutputFormat ||
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
-         !(mOutputUsage & GRALLOC_USAGE_HW_COMPOSER))) {
+        (mOutputFormat != mDefaultOutputFormat || mOutputUsage != GRALLOC_USAGE_HW_COMPOSER)) {
         // We must have just switched from GPU-only to MIXED or HWC
         // composition. Stop using the format and usage requested by the GPU
         // driver; they may be suboptimal when HWC is writing to the output
@@ -221,9 +179,7 @@ status_t LegacyVirtualDisplaySurface::prepareFrame(CompositionType compositionTy
         // format/usage and get a new buffer when the GPU driver calls
         // dequeueBuffer().
         mOutputFormat = mDefaultOutputFormat;
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-        mOutputUsage = mQtiDSExtnIntf->qtiSetOutputUsage(GRALLOC_USAGE_HW_COMPOSER);
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
+        mOutputUsage = GRALLOC_USAGE_HW_COMPOSER;
         refreshOutputBuffer();
     }
 
@@ -277,11 +233,8 @@ status_t LegacyVirtualDisplaySurface::advanceFrame(float hdrSdrRatio) {
             hwcBuffer = fbBuffer; // HWC hasn't previously seen this buffer in this slot
         }
         // TODO: Correctly propagate the dataspace from GL composition
-
         result = mHwc.setClientTarget(*halVirtualDisplayId, mFbProducerSlot, mFbFence, hwcBuffer,
-// QTI_BEGIN: 2025-06-29: Display: sf: Add FBT WCG blending space support for WFD am: d8cd658cc9 am: d8cd658cc9
-                                      mQtiVdsDataSpace, hdrSdrRatio);
-// QTI_END: 2025-06-29: Display: sf: Add FBT WCG blending space support for WFD am: d8cd658cc9 am: d8cd658cc9
+                                      ui::Dataspace::UNKNOWN, hdrSdrRatio);
     }
 
     return result;
@@ -290,6 +243,7 @@ status_t LegacyVirtualDisplaySurface::advanceFrame(float hdrSdrRatio) {
 void LegacyVirtualDisplaySurface::onFrameCommitted() {
     const auto halDisplayId = asHalDisplayId(mVirtualIdVariant);
     if (!halDisplayId.has_value()) {
+        resetPerFrameState();
         return;
     }
 
@@ -311,7 +265,7 @@ void LegacyVirtualDisplaySurface::onFrameCommitted() {
         int sslot = mapProducer2SourceSlot(SOURCE_SINK, mOutputProducerSlot);
         QueueBufferOutput qbo;
         VDS_LOGV("%s: queue sink sslot=%d", __func__, sslot);
-        if (retireFence->isValid() && mMustRecompose) {
+        if (mMustRecompose) {
             status_t result =
                     mSource[SOURCE_SINK]
                             ->queueBuffer(sslot,
@@ -348,6 +302,9 @@ void LegacyVirtualDisplaySurface::resizeBuffers(const ui::Size& newSize) {
 }
 
 const sp<Fence>& LegacyVirtualDisplaySurface::getClientTargetAcquireFence() const {
+    if (FlagManager::getInstance().vd_aware_scheduler() && isBackedByGpu()) {
+        return mGpuClientTargetAcquireFence;
+    }
     return mFbFence;
 }
 
@@ -375,12 +332,6 @@ status_t LegacyVirtualDisplaySurface::dequeueBuffer(Source source, PixelFormat f
                                                     uint64_t usage, int* sslot, sp<Fence>* fence) {
     LOG_ALWAYS_FATAL_IF(isBackedByGpu());
 
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-    if (mQtiDSExtnIntf && source == SOURCE_SCRATCH) {
-        usage = mQtiDSExtnIntf->qtiExcludeVideoFromScratchBuffer(ftl::enum_string(source), usage);
-    }
-
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
     status_t result =
             mSource[source]->dequeueBuffer(sslot, fence, mSinkBufferWidth, mSinkBufferHeight,
                                            format, usage, nullptr, nullptr);
@@ -479,9 +430,7 @@ status_t LegacyVirtualDisplaySurface::dequeueBuffer(int* pslot, sp<Fence>* fence
                      __func__, w, h, format, usage, mSinkBufferWidth, mSinkBufferHeight,
                      buf->getPixelFormat(), buf->getUsage());
             mOutputFormat = format;
-// QTI_BEGIN: 2023-01-24: Display: sf: Add support for multiple displays
-            mOutputUsage = mQtiDSExtnIntf->qtiSetOutputUsage(usage);
-// QTI_END: 2023-01-24: Display: sf: Add support for multiple displays
+            mOutputUsage = usage;
             result = refreshOutputBuffer();
             if (result < 0) return result;
         }
@@ -523,6 +472,9 @@ status_t LegacyVirtualDisplaySurface::attachBuffer(int*, const sp<GraphicBuffer>
 status_t LegacyVirtualDisplaySurface::queueBuffer(int pslot, const QueueBufferInput& input,
                                                   QueueBufferOutput* output) {
     if (isBackedByGpu()) {
+        if (FlagManager::getInstance().vd_aware_scheduler()) {
+            mGpuClientTargetAcquireFence = input.fence;
+        }
         return mSource[SOURCE_SINK]->queueBuffer(pslot, input, output);
     }
 
@@ -551,9 +503,6 @@ status_t LegacyVirtualDisplaySurface::queueBuffer(int pslot, const QueueBufferIn
                     item.mSlot, sslot);
         mFbProducerSlot = mapSource2ProducerSlot(SOURCE_SCRATCH, item.mSlot);
         mFbFence = mSlots[item.mSlot].mFence;
-// QTI_BEGIN: 2025-06-29: Display: sf: Add FBT WCG blending space support for WFD am: d8cd658cc9 am: d8cd658cc9
-        mQtiVdsDataSpace = static_cast<ui::Dataspace>(item.mDataSpace);
-// QTI_END: 2025-06-29: Display: sf: Add FBT WCG blending space support for WFD am: d8cd658cc9 am: d8cd658cc9
 
     } else {
         LOG_FATAL_IF(mCompositionType != CompositionType::Gpu,
@@ -677,12 +626,10 @@ void LegacyVirtualDisplaySurface::updateQueueBufferOutput(QueueBufferOutput&& qb
 void LegacyVirtualDisplaySurface::resetPerFrameState() {
     mCompositionType = CompositionType::Unknown;
     mFbFence = Fence::NO_FENCE;
+    mGpuClientTargetAcquireFence = Fence::NO_FENCE;
     mOutputFence = Fence::NO_FENCE;
     mOutputProducerSlot = -1;
     mFbProducerSlot = -1;
-// QTI_BEGIN: 2025-06-29: Display: sf: Add FBT WCG blending space support for WFD am: d8cd658cc9 am: d8cd658cc9
-    mQtiVdsDataSpace = ui::Dataspace::UNKNOWN;
-// QTI_END: 2025-06-29: Display: sf: Add FBT WCG blending space support for WFD am: d8cd658cc9 am: d8cd658cc9
 }
 
 status_t LegacyVirtualDisplaySurface::refreshOutputBuffer() {

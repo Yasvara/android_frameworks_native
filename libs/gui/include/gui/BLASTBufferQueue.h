@@ -14,14 +14,6 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-/* Changes from Qualcomm Innovation Center are provided under the following license:
- *
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
- * SPDX-License-Identifier: BSD-3-Clause-Clear
- */
-
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
 #ifndef ANDROID_GUI_BLAST_BUFFER_QUEUE_H
 #define ANDROID_GUI_BLAST_BUFFER_QUEUE_H
 
@@ -29,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <queue>
+#include <semaphore>
 
 #include <ftl/small_map.h>
 #include <gui/BufferItem.h>
@@ -37,6 +30,10 @@
 #include <gui/IGraphicBufferConsumer.h>
 #include <gui/IGraphicBufferProducer.h>
 #include <gui/SurfaceComposerClient.h>
+#include <gui/view/Surface.h>
+
+#include <android/gui/BLASTBufferQueueState.h>
+#include <android/gui/BnBLASTBufferQueue.h>
 
 #include <utils/Condition.h>
 #include <utils/Mutex.h>
@@ -46,21 +43,20 @@
 
 #include <com_android_graphics_libgui_flags.h>
 
-#include "../../libs/gui/QtiExtension/QtiBLASTBufferQueueExtension.h"
 namespace android {
 
 // Sizes determined empirically to avoid allocations during common activity.
 constexpr size_t kSubmittedBuffersMapSizeHint = 8;
 constexpr size_t kDequeueTimestampsMapSizeHint = 32;
 
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-namespace libguiextension {
-class QtiBLASTBufferQueueExtension;
-};
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
 class BLASTBufferQueue;
 class BufferItemConsumer;
 class BufferReleaseReader;
+
+namespace gui {
+class ITransactionHangCallback;
+class ITransactionReadyCallback;
+}
 
 class BLASTBufferItemConsumer : public BufferItemConsumer {
 public:
@@ -80,6 +76,7 @@ protected:
     void onSidebandStreamChanged() override EXCLUDES(mMutex);
     void onSetFrameRate(float frameRate, int8_t compatibility,
                         int8_t changeFrameRateStrategy) override;
+    sp<gui::IBLASTBufferQueue> getBLASTBufferQueue() const override;
 
 private:
     BLASTBufferItemConsumer(const sp<IGraphicBufferProducer>& producer,
@@ -92,6 +89,8 @@ private:
 
     friend class sp<BLASTBufferItemConsumer>;
 
+    void onDisconnectLocked() REQUIRES(mMutex);
+
     const wp<BLASTBufferQueue> mBLASTBufferQueue;
 
     uint64_t mCurrentFrameNumber GUARDED_BY(mMutex) = 0;
@@ -103,31 +102,24 @@ private:
     bool mPreviouslyConnected GUARDED_BY(mMutex);
 };
 
-class BLASTBufferQueue : public ConsumerBase::FrameAvailableListener {
+class BLASTBufferQueue : public gui::BnBLASTBufferQueue,
+                         public ConsumerBase::FrameAvailableListener {
 public:
     sp<IGraphicBufferProducer> getIGraphicBufferProducer() const {
         return mProducer;
     }
-    sp<Surface> getSurface(bool includeSurfaceControlHandle);
+    sp<Surface> getSurface(bool includeSurfaceControlHandle,
+                           std::optional<IGraphicBufferProducer::SurfaceConfig>&& surfaceConfig =
+                                   std::nullopt) EXCLUDES(mMutex);
     bool isSameSurfaceControl(const sp<SurfaceControl>& surfaceControl) const;
 
-// QTI_BEGIN: 2023-02-15: Display: perf: recover the pre-rendering feature in the U
     void qtiSetUndequeuedBufferCount(int count) {
-// QTI_END: 2023-02-15: Display: perf: recover the pre-rendering feature in the U
-// QTI_BEGIN: 2023-04-24: Performance: gui: Fix for thread safety
         mQtiNumUndequeued.store(count, std::memory_order_relaxed);
-// QTI_END: 2023-04-24: Performance: gui: Fix for thread safety
-// QTI_BEGIN: 2023-02-15: Display: perf: recover the pre-rendering feature in the U
     }
 
     int qtiGetUndequeuedBufferCount() const {
-// QTI_END: 2023-02-15: Display: perf: recover the pre-rendering feature in the U
-// QTI_BEGIN: 2023-04-24: Performance: gui: Fix for thread safety
         return mQtiNumUndequeued.load(std::memory_order_relaxed);
-// QTI_END: 2023-04-24: Performance: gui: Fix for thread safety
-// QTI_BEGIN: 2023-02-15: Display: perf: recover the pre-rendering feature in the U
     }
-// QTI_END: 2023-02-15: Display: perf: recover the pre-rendering feature in the U
     void onFrameReplaced(const BufferItem& item) override;
     void onFrameAvailable(const BufferItem& item) override;
     void onDisconnect() override;
@@ -145,21 +137,25 @@ public:
 
     ReleaseBufferCallback makeReleaseBufferCallbackThunk();
     void releaseBufferCallback(const ReleaseCallbackId& id, const sp<Fence>& releaseFence,
-                               std::optional<uint32_t> currentMaxAcquiredBufferCount);
+                               std::optional<uint32_t> currentMaxAcquiredBufferCount)
+            EXCLUDES(mMutex);
     void releaseBufferCallbackLocked(const ReleaseCallbackId& id, const sp<Fence>& releaseFence,
                                      std::optional<uint32_t> currentMaxAcquiredBufferCount,
                                      bool fakeRelease) REQUIRES(mMutex);
 
     bool syncNextTransaction(std::function<void(SurfaceComposerClient::Transaction*)> callback,
                              bool acquireSingleBuffer = true);
-    void stopContinuousSyncTransaction();
+    bool syncNextTransaction(sp<gui::ITransactionReadyCallback> callback,
+                             bool acquireSingleBuffer = true);
+    binder::Status stopContinuousSyncTransaction() override;
     void clearSyncTransaction();
 
     void mergeWithNextTransaction(SurfaceComposerClient::Transaction* t, uint64_t frameNumber);
     void applyPendingTransactions(uint64_t frameNumber);
     SurfaceComposerClient::Transaction* gatherPendingTransactions(uint64_t frameNumber);
 
-    void update(const sp<SurfaceControl>& surface, uint32_t width, uint32_t height, int32_t format);
+    binder::Status update(const view::SurfaceControl& surfaceControl, int32_t width, int32_t height,
+                          int32_t format) override;
 
     status_t setFrameRate(float frameRate, int8_t compatibility, bool shouldBeSeamless);
     status_t setFrameTimelineInfo(uint64_t frameNumber, const FrameTimelineInfo& info);
@@ -179,7 +175,7 @@ public:
      * Set a callback to be invoked when we are hung. The string parameter
      * indicates the reason for the hang.
      */
-    void setTransactionHangCallback(std::function<void(const std::string&)> callback);
+    void setTransactionHangCallback(sp<gui::ITransactionHangCallback> callback);
     void setApplyToken(sp<IBinder>);
 
     void setCornerRadiiCallback(std::function<void(const gui::CornerRadii)>)
@@ -191,6 +187,40 @@ public:
             EXCLUDES(mWaitForBufferReleaseMutex);
     std::function<void(const nsecs_t)> getWaitForBufferReleaseCallback() const
             EXCLUDES(mWaitForBufferReleaseMutex);
+
+    // Methods from IBLASTBufferQueue
+    binder::Status syncNextTransaction(bool acquireSingleBuffer,
+                                       const sp<gui::ITransactionReadyCallback>& callback,
+                                       bool* outSuccess) override;
+    binder::Status mergeWithNextTransaction(SurfaceComposerClient::Transaction* t) override;
+    binder::Status setRemote(const sp<gui::IBLASTBufferQueue>& remoteBBQ,
+                             gui::BLASTBufferQueueState* outState) override;
+    binder::Status clearRemote(const gui::BLASTBufferQueueState& state) override;
+    binder::Status getSurfaceForPixelCopy(android::view::Surface* outSurface) override;
+
+    // Sets this BBQ as the remote BBQ for the given host BBQ. This method is responsible for
+    // ensuring that the state handoff is performed correctly.
+    status_t setAsRemoteFor(const sp<gui::IBLASTBufferQueue>& host);
+
+    // Performs the given function on the JVM-attached thread (if one exists). Once the function is
+    // complete, the function must release the semaphore.
+    typedef std::function<void(std::function<void()>, std::binary_semaphore&)>
+            PerformOnJVMAttachedThread;
+
+    void setPerformOnJVMAttachedThread(PerformOnJVMAttachedThread performOnJVMAttachedThread) {
+        mPerformOnJVMAttachedThread = std::move(performOnJVMAttachedThread);
+    }
+
+    void performOnJVMAttachedThread(std::function<void()> func) {
+        if (mPerformOnJVMAttachedThread) {
+            std::binary_semaphore semaphore(0);
+            mPerformOnJVMAttachedThread(std::move(func), semaphore);
+            semaphore.acquire();
+        } else {
+            ALOGE("performOnJVMAttachedThread is not set");
+            func();
+        }
+    }
 
     virtual ~BLASTBufferQueue();
 
@@ -205,11 +235,8 @@ private:
     friend class BBQBufferQueueProducer;
     friend class TestBLASTBufferQueue;
     friend class BBQBufferQueueCore;
+    friend class BLASTBufferQueueTestHelper;
 
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-    friend class libguiextension::QtiBLASTBufferQueueExtension;
-    libguiextension::QtiBLASTBufferQueueExtension* mQtiBBQExtn = nullptr;
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
     // can't be copied
     BLASTBufferQueue& operator = (const BLASTBufferQueue& rhs);
     BLASTBufferQueue(const BLASTBufferQueue& rhs);
@@ -219,8 +246,8 @@ private:
     void initialize();
     void resizeFrameEventHistory(size_t newSize);
 
-    status_t acquireNextBufferLocked(
-            const std::optional<SurfaceComposerClient::Transaction*> transaction) REQUIRES(mMutex);
+    status_t acquireNextBufferLocked(SurfaceComposerClient::Transaction* const transaction)
+            REQUIRES(mMutex);
     Rect computeCrop(const BufferItem& item) REQUIRES(mMutex);
     // Return true if we need to reject the buffer based on the scaling mode and the buffer size.
     bool rejectBuffer(const BufferItem& item) REQUIRES(mMutex);
@@ -233,13 +260,53 @@ private:
     void releaseBuffer(const ReleaseCallbackId& callbackId, const sp<Fence>& releaseFence)
             REQUIRES(mMutex);
 
+    // Helpers for AIDL methods
+    binder::Status updateLocked(const view::SurfaceControl& surfaceControl, int32_t width,
+                                int32_t height, int32_t format) REQUIRES(mMutex);
+    sp<Surface> getSurfaceLocked(
+            bool includeSurfaceControlHandle,
+            std::optional<IGraphicBufferProducer::SurfaceConfig>&& surfaceConfig = std::nullopt)
+            REQUIRES(mMutex);
+    bool syncNextTransactionLocked(sp<gui::ITransactionReadyCallback> callback,
+                                   bool acquireSingleBuffer) REQUIRES(mMutex);
+    void mergeWithNextTransactionLocked(SurfaceComposerClient::Transaction* t, uint64_t frameNumber)
+            REQUIRES(mMutex);
+    uint64_t getLastAcquiredFrameNumLocked() REQUIRES(mMutex);
+
+    // Helpers to safely call AIDL callbacks from a JVM-attached thread (if relevant)
+    void callTransactionHangCallback(gui::ITransactionHangCallback& callback,
+                                     const std::string& reason);
+    void callTransactionReadyCallback(gui::ITransactionReadyCallback& callback,
+                                      const SurfaceComposerClient::Transaction& t);
+
+    // Helper method to manage the lock ordering between mMutex and the remote BBQ's mutex. It
+    // ensures that we have mMutex held while calling the local function if there is no remote
+    // set, but that we drop mMutex while forwarding the call to the remote BBQ.
+    template <typename RemoteFunc, typename LocalFunc>
+    binder::Status forwardOrExecute(RemoteFunc&& remoteFunc, LocalFunc&& localFunc)
+            EXCLUDES(mMutex) {
+        sp<gui::IBLASTBufferQueue> remote;
+        {
+            std::lock_guard _lock{mMutex};
+            if (mRemoteBBQ != nullptr) {
+                remote = mRemoteBBQ;
+            } else {
+                return localFunc();
+            }
+        }
+        return remoteFunc(remote);
+    }
+
+    gui::BLASTBufferQueueState mState GUARDED_BY(mMutex);
+
+    // Duplicated outside of mState for debugging without holding the lock
     std::string mName;
+
     // Represents the queued buffer count from buffer queue,
     // pre-BLAST. This is mNumFrameAvailable (buffers that queued to blast) +
     // mNumAcquired (buffers that queued to SF)  mPendingRelease.size() (buffers that are held by
     // blast). This counter is read by android studio profiler.
     std::string mQueuedBufferTrace;
-    sp<SurfaceControl> mSurfaceControl GUARDED_BY(mMutex);
 
     mutable std::mutex mMutex;
     mutable std::mutex mCornerRadiiCallbackMutex;
@@ -249,9 +316,7 @@ private:
     // BufferQueue internally allows 1 more than
     // the max to be acquired
     int32_t mMaxAcquiredBuffers GUARDED_BY(mMutex) = 1;
-// QTI_BEGIN: 2023-04-24: Performance: gui: Fix for thread safety
     std::atomic<int> mQtiNumUndequeued{0};
-// QTI_END: 2023-04-24: Performance: gui: Fix for thread safety
     int32_t mNumFrameAvailable GUARDED_BY(mMutex) = 0;
     int32_t mNumAcquired GUARDED_BY(mMutex) = 0;
 
@@ -279,19 +344,6 @@ private:
         }
     };
     std::deque<ReleasedBuffer> mPendingRelease GUARDED_BY(mMutex);
-
-    ui::Size mSize GUARDED_BY(mMutex);
-    ui::Size mRequestedSize GUARDED_BY(mMutex);
-    int32_t mFormat GUARDED_BY(mMutex);
-
-    // Buffers may reach SurfaceFlinger out of order. Buffer barriers are used to ensure that
-    // a buffer with a given frame number is only applied in SurfaceFlinger once a previous buffer
-    // with a lower frame number is applied. Transactions that are not applied by BLASTBufferQueue
-    // always wait on the last buffer applied by BLASTBufferQueue using these barriers.
-    // Barriers are set on a layer, and are not shared across layers. This means if the layer
-    // backing this BLASTBufferQueue changes, the barrier will be invalid. This flag is used to
-    // track when the layer is changed so the barrier can be skipped.
-    bool mSetBufferBarrier GUARDED_BY(mMutex) = false;
 
     // Keep a copy of the current picture profile handle, so it can be moved to a new
     // SurfaceControl when BBQ migrates via ::update.
@@ -335,16 +387,12 @@ private:
     void setMatrix(SurfaceComposerClient::Transaction* t, const BufferInfo& bufferInfo)
             REQUIRES(mMutex);
 
-    uint32_t mTransformHint GUARDED_BY(mMutex);
     gui::CornerRadii mLastCornerRadii GUARDED_BY(mMutex);
 
     sp<IGraphicBufferConsumer> mConsumer;
     sp<IGraphicBufferProducer> mProducer;
     sp<BLASTBufferItemConsumer> mBufferItemConsumer;
 
-    std::function<void(SurfaceComposerClient::Transaction*)> mTransactionReadyCallback
-            GUARDED_BY(mMutex);
-    SurfaceComposerClient::Transaction* mSyncTransaction GUARDED_BY(mMutex);
     std::vector<std::tuple<uint64_t /* framenumber */, SurfaceComposerClient::Transaction>>
             mPendingTransactions GUARDED_BY(mMutex);
 
@@ -354,10 +402,6 @@ private:
     uint64_t mLastAcquiredBufferId GUARDED_BY(mMutex) = 0;
     // Tracks the last acquired frame number
     uint64_t mLastAcquiredFrameNumber GUARDED_BY(mMutex) = 0;
-
-    // Queues up transactions using this token in SurfaceFlinger. This prevents queued up
-    // transactions from other parts of the client from blocking this transaction.
-    sp<IBinder> mApplyToken GUARDED_BY(mMutex) = sp<BBinder>::make();
 
     // Guards access to mDequeueTimestamps since we cannot hold to mMutex in onFrameDequeued or
     // we will deadlock.
@@ -373,16 +417,6 @@ private:
 
     uint32_t mCurrentMaxAcquiredBufferCount GUARDED_BY(mMutex);
 
-    // Flag to determine if syncTransaction should only acquire a single buffer and then clear or
-    // continue to acquire buffers until explicitly cleared
-    bool mAcquireSingleBuffer GUARDED_BY(mMutex) = true;
-
-    // True if BBQ will update the destination frame used to scale the buffer to the requested size.
-    // If false, the caller is responsible for updating the destination frame on the BBQ
-    // surfacecontol. This is useful if the caller wants to synchronize the buffer scale with
-    // additional scales in the hierarchy.
-    bool mUpdateDestinationFrame GUARDED_BY(mMutex) = true;
-
     // We send all transactions on our apply token over one-way binder calls to avoid blocking
     // client threads. All of our transactions remain in order, since they are one-way binder calls
     // from a single process, to a single interface. However once we give up a Transaction for sync
@@ -391,14 +425,8 @@ private:
     // wait on the commit callback for every normal frame (since even emitting them has a
     // performance cost) this means we need a method to ensure frames are in order when switching
     // from one-way application on our apply token, to application on some other apply token. We
-    // make use of setBufferHasBarrier to declare this ordering. This boolean simply tracks when we
-    // need to set this flag, notably only in the case where we are transitioning from a previous
-    // transaction applied by us (one way, may not yet have reached server) and an upcoming
-    // transaction that will be applied by some sync consumer.
-    bool mAppliedLastTransaction GUARDED_BY(mMutex) = false;
+    // make use of setBufferHasBarrier to declare this ordering.
     uint64_t mLastAppliedFrameNumber GUARDED_BY(mMutex) = 0;
-
-    std::function<void(const std::string&)> mTransactionHangCallback;
 
     std::unordered_set<uint64_t> mSyncedFrameNumbers GUARDED_BY(mMutex);
 
@@ -413,9 +441,19 @@ private:
     std::shared_ptr<gui::BufferReleaseChannel::ProducerEndpoint> mBufferReleaseProducer;
 
     void updateBufferReleaseProducer() REQUIRES(mMutex);
-    void drainBufferReleaseConsumer();
+    void drainBufferReleaseConsumer() EXCLUDES(mMutex);
+    void drainBufferReleaseConsumerLocked() REQUIRES(mMutex);
 
     std::shared_ptr<BufferReleaseReader> mBufferReleaseReader;
+
+    sp<gui::IBLASTBufferQueue> mRemoteBBQ GUARDED_BY(mMutex);
+    sp<gui::IBLASTBufferQueue> mHostBBQ GUARDED_BY(mMutex);
+
+    PerformOnJVMAttachedThread mPerformOnJVMAttachedThread = [](std::function<void()> func,
+                                                                std::binary_semaphore& semaphore) {
+        func();
+        semaphore.release();
+    };
 };
 
 } // namespace android

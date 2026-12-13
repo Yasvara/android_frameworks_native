@@ -26,23 +26,12 @@
 #include <surfacetexture/ImageConsumer.h>
 #include <surfacetexture/SurfaceTexture.h>
 
-// QTI_BEGIN: 2024-02-27: Graphics: nativedisplay: fix video call flicker issue
-#include "../QtiExtension/QtiImageConsumerExtension.h"
-
-
-// QTI_END: 2024-02-27: Graphics: nativedisplay: fix video call flicker issue
 // Macro for including the SurfaceTexture name in log messages
 #define IMG_LOGE(x, ...) ALOGE("[%s] " x, st.mName.c_str(), ##__VA_ARGS__)
 #define IMG_LOGV(x, ...) ALOGV("[%s] " x, st.mName.c_str(), ##__VA_ARGS__)
 
 namespace android {
 
-// QTI_BEGIN: 2024-02-27: Graphics: nativedisplay: fix video call flicker issue
-ImageConsumer::ImageConsumer() {
-    mQtiImageConsumerExtn = std::make_shared<android::libnativedisplay::QtiImageConsumerExtension>(this);
-}
-
-// QTI_END: 2024-02-27: Graphics: nativedisplay: fix video call flicker issue
 sp<GraphicBuffer> ImageConsumer::dequeueBuffer(int* outSlotid, android_dataspace* outDataspace,
                                                HdrMetadata* outHdrMetadata, bool* outQueueEmpty,
                                                SurfaceTexture& st,
@@ -91,7 +80,7 @@ sp<GraphicBuffer> ImageConsumer::dequeueBuffer(int* outSlotid, android_dataspace
         // Wait on the producer fence for the buffer to be ready.
         err = fenceWait(item.mFence->get(), fencePassThroughHandle);
         if (err != OK) {
-            st.releaseBufferLocked(buffer);
+            st.releaseBufferLocked(buffer, item.mFence);
             return nullptr;
         }
     }
@@ -107,7 +96,7 @@ sp<GraphicBuffer> ImageConsumer::dequeueBuffer(int* outSlotid, android_dataspace
                           fencePassThroughHandle);
         if (OK != err) {
             IMG_LOGE("Error creating release fence: %s (%d)", strerror(-err), err);
-            st.releaseBufferLocked(buffer);
+            st.releaseBufferLocked(buffer, item.mFence);
             return nullptr;
         }
         mImageData.get(buffer)->get().eglFence() = eglFence;
@@ -138,15 +127,13 @@ sp<GraphicBuffer> ImageConsumer::dequeueBuffer(int* outSlotid, android_dataspace
             eglDestroySyncKHR(display, previousFence);
         }
 
-        status_t status = st.releaseBufferLocked(st.mCurrentTexture);
+        status_t status = st.releaseBufferLocked(st.mCurrentTexture, st.mCurrentFence);
         if (status < NO_ERROR) {
             IMG_LOGE("dequeueImage: failed to release buffer: %s (%d)", strerror(-status), status);
             err = status;
             // Keep going, with error raised.
         }
     }
-
-    mQtiImageConsumerExtn->updateBufferDataSpace(buffer, item);
 
     // Update the state.
     st.mCurrentTexture = buffer;

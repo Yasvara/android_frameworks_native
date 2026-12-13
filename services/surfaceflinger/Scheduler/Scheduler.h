@@ -14,18 +14,6 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-/* Changes from Qualcomm Innovation Center are provided under the following license:
- *
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-// QTI_BEGIN: 2025-02-12: Display: sf: avoid smomo override when game frame rate override is present
- * Copyright (c) 2023-2025 Qualcomm Innovation Center, Inc. All rights reserved.
-// QTI_END: 2025-02-12: Display: sf: avoid smomo override when game frame rate override is present
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
- * SPDX-License-Identifier: BSD-3-Clause-Clear
- */
-
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
 #pragma once
 
 #include <atomic>
@@ -107,23 +95,66 @@ public:
     // Force `pacesetterId` as the pacesetter display, which will remain as the pacesetter display
     // until it is unregistered or the forced pacesetter is reset. Returns true if the forced
     // pacesetter is different from the previous pacesetter.
-    bool forcePacesetterDisplay(PhysicalDisplayId pacesetterId) REQUIRES(kMainThreadContext)
+    bool forcePacesetterDisplay(DisplayIdVariant pacesetterId) REQUIRES(kMainThreadContext)
             EXCLUDES(mDisplayLock);
 
     // Clears forced pacesetter display if present and automatically selects a new pacesetter. No-op
     // if `mForcedPacesetterDisplayId` is not set.
     bool resetForcedPacesetterDisplay() REQUIRES(kMainThreadContext) EXCLUDES(mDisplayLock);
 
-    PhysicalDisplayId getPacesetterDisplayId() const EXCLUDES(mDisplayLock);
+    DisplayIdVariant getPacesetterDisplayId() const EXCLUDES(mDisplayLock);
 
     using RefreshRateSelectorPtr = std::shared_ptr<RefreshRateSelector>;
 
     using ConstVsyncSchedulePtr = std::shared_ptr<const VsyncSchedule>;
     using VsyncSchedulePtr = std::shared_ptr<VsyncSchedule>;
 
-    void registerDisplay(PhysicalDisplayId, ui::DisplayConnectionType, RefreshRateSelectorPtr)
+    // Smart wrapper for layer content requirements summary vectors.
+    // Intercepts policy wipe requests (.forceRecompute()) during display power state transitions
+    // to mark the state as force-recompute rather than erasing existing elements. This guarantees
+    // that intermediate evaluation loops read previous heuristic limits instead of falling
+    // back to empty (0 layers) peak refresh rate evaluations, while forcing subsequent
+    // policy summaries to trigger a fresh mode update loop.
+    class ContentRequirements {
+    public:
+        using Summary = LayerHistory::Summary;
+
+        ContentRequirements() = default;
+
+        // Implicitly constructible from Summary vectors. This design enables direct
+        // assignment syntax from both empty initializers (contentRequirements = {}) during
+        // resets and computed heuristic moves (currentState = summary) without compiler ambiguity.
+        ContentRequirements(Summary summary)
+              : mSummary(std::move(summary)), mForceRecompute(false) {}
+
+        // Marks the requirement heuristics to be force-recomputed while preserving vector elements.
+        void forceRecompute() { mForceRecompute = true; }
+
+        // Compares against a fresh summary. Fails automatically when mForceRecompute is set
+        // to force policy updates to trigger downstream screen mode recalculations.
+        bool operator==(const Summary& other) const {
+            if (mForceRecompute) return false;
+            return mSummary == other;
+        }
+
+        // Enables implicit conversion when passed to RefreshRateSelector query methods
+        // expecting const std::vector<LayerRequirement>& arguments.
+        operator const Summary&() const { return mSummary; }
+
+        bool empty() const { return mSummary.empty(); }
+
+    private:
+        friend class SchedulerTest;
+        friend class TestableScheduler;
+
+        Summary mSummary;
+        bool mForceRecompute = false;
+    };
+
+    void registerDisplay(DisplayIdVariant, std::optional<ui::DisplayConnectionType>,
+                         RefreshRateSelectorPtr, Fps virtualDisplayRequestedRefreshRate)
             REQUIRES(kMainThreadContext) EXCLUDES(mDisplayLock);
-    void unregisterDisplay(PhysicalDisplayId) REQUIRES(kMainThreadContext)
+    void unregisterDisplay(DisplayIdVariant) REQUIRES(kMainThreadContext)
             EXCLUDES(mDisplayLock, mPolicyLock);
 
     void run();
@@ -136,11 +167,9 @@ public:
     using Impl::scheduleConfigure;
     using Impl::scheduleFrame;
     using Impl::scheduleImmediateFrame;
+    using Impl::postMessageDelayed;
+    using Impl::cancelMessage;
 
-// QTI_BEGIN: 2023-03-06: Display: SF: Squash commit of SF Extensions.
-    using Impl::qtiScheduleFrameImmed;
-
-// QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
     // Schedule an asynchronous or synchronous task on the main thread.
     template <typename F, typename T = std::invoke_result_t<F>>
     [[nodiscard]] std::future<T> schedule(F&& f) {
@@ -168,19 +197,19 @@ public:
 
     void dispatchHotplugError(int32_t errorCode);
 
-    // Returns true if the PhysicalDisplayId is the pacesetter.
-    bool updatePolicyContentRequirements(PhysicalDisplayId, const FrameRateMode&,
-                                         bool clearContentRequirements)
+    // Returns true if the DisplayIdVariant is the pacesetter.
+    bool updatePolicyContentRequirements(DisplayIdVariant, const FrameRateMode&,
+                                         bool forceRecomputeContentRequirements)
             EXCLUDES(mPolicyLock, mDisplayLock);
 
-    // Returns true if the PhysicalDisplayId is the pacesetter.
-    bool onDisplayModeAndFrameRateOverridesChanged(PhysicalDisplayId, const FrameRateMode&,
-                                                   bool clearContentRequirements)
+    // Returns true if the DisplayIdVariant is the pacesetter.
+    bool onDisplayModeAndFrameRateOverridesChanged(DisplayIdVariant, const FrameRateMode&,
+                                                   bool forceRecomputeContentRequirements)
             EXCLUDES(mPolicyLock, mDisplayLock);
 
-    // Returns true if the PhysicalDisplayId is the pacesetter.
-    bool onDisplayModeChanged(PhysicalDisplayId, const FrameRateMode&,
-                              bool clearContentRequirements) EXCLUDES(mPolicyLock);
+    // Returns true if the DisplayIdVariant is the pacesetter.
+    bool onDisplayModeChanged(DisplayIdVariant, const FrameRateMode&,
+                              bool forceRecomputeContentRequirements) EXCLUDES(mPolicyLock);
 
     void onDisplayModeRejected(PhysicalDisplayId, DisplayModeId);
 
@@ -200,10 +229,9 @@ public:
     // display.
     template <typename... Args,
               typename Handler = std::optional<VsyncConfig> (VsyncModulator::*)(Args...)>
-    void modulateVsync(std::optional<PhysicalDisplayId> id, Handler handler, Args... args) {
+    void modulateVsync(std::optional<DisplayIdVariant> id, Handler handler, Args... args) {
         if (id) {
             std::scoped_lock lock(mDisplayLock);
-            ftl::FakeGuard guard(kMainThreadContext);
             if (id != mPacesetterDisplayId) {
                 return;
             }
@@ -214,10 +242,11 @@ public:
         }
     }
 
-    void updatePhaseConfiguration(PhysicalDisplayId, Fps) EXCLUDES(mVsyncConfigLock);
+    void updatePhaseConfiguration(DisplayIdVariant, Fps) EXCLUDES(mVsyncConfigLock);
     void reloadPhaseConfiguration(const FrameRateMode&, Duration minSfDuration,
                                   Duration maxSfDuration, Duration appDuration)
             EXCLUDES(mVsyncConfigLock);
+    void resetPhaseConfiguration(const FrameRateMode&) EXCLUDES(mVsyncConfigLock);
 
     VsyncConfigSet getCurrentVsyncConfigs() const EXCLUDES(mVsyncConfigLock) {
         std::scoped_lock lock{mVsyncConfigLock};
@@ -235,16 +264,12 @@ public:
         return refreshRate.getPeriodNsecs() - sfVsyncOffset.ns() + 1000000;
     }
 
-    VsyncConfiguration* getVsyncConfiguration_ptr() {
-        std::scoped_lock lock{mVsyncConfigLock};
-        return mVsyncConfiguration.get();
-    }
     // Combines resyncToHardwareVsync, setRenderRate, and updatePhaseConfiguration.
     enum class ResyncToModeOpts { None, PeakRenderRate };
     void resyncToMode(const FrameRateMode&, ResyncToModeOpts = ResyncToModeOpts::None);
 
     // TODO: b/434757601 - Merge with DMC::setActiveMode.
-    void setRenderRate(PhysicalDisplayId, Fps renderRate, bool applyImmediately);
+    void setRenderRate(DisplayIdVariant, Fps renderRate, bool applyImmediately);
 
     void enableHardwareVsync(PhysicalDisplayId) REQUIRES(kMainThreadContext);
     void disableHardwareVsync(PhysicalDisplayId, bool disallow) REQUIRES(kMainThreadContext);
@@ -295,16 +320,16 @@ public:
     void onTouchHint();
 
     // Returns true if the pacesetter display designation was changed due to power mode change.
-    bool setDisplayPowerMode(PhysicalDisplayId, hal::PowerMode) REQUIRES(kMainThreadContext)
+    bool setDisplayPowerMode(DisplayIdVariant, hal::PowerMode) REQUIRES(kMainThreadContext)
             EXCLUDES(mPolicyLock);
 
     // TODO(b/255635821): Track this per display.
     void setActiveDisplayPowerModeForRefreshRateStats(hal::PowerMode) REQUIRES(kMainThreadContext);
 
-    ConstVsyncSchedulePtr getVsyncSchedule(std::optional<PhysicalDisplayId> = std::nullopt) const
+    ConstVsyncSchedulePtr getVsyncSchedule(std::optional<DisplayIdVariant> = std::nullopt) const
             EXCLUDES(mDisplayLock);
 
-    VsyncSchedulePtr getVsyncSchedule(std::optional<PhysicalDisplayId> idOpt = std::nullopt)
+    VsyncSchedulePtr getVsyncSchedule(std::optional<DisplayIdVariant> idOpt = std::nullopt)
             EXCLUDES(mDisplayLock) {
         return std::const_pointer_cast<VsyncSchedule>(std::as_const(*this).getVsyncSchedule(idOpt));
     }
@@ -318,7 +343,8 @@ public:
 
     // Returns true if a given vsync timestamp is considered valid vsync
     // for a given uid
-    bool isVsyncValid(TimePoint expectedVsyncTime, uid_t uid) const;
+    bool isVsyncValid(TimePoint expectedVsyncTime, uid_t uid,
+                      const std::shared_ptr<VsyncSchedule>& = nullptr) const;
 
     bool isVsyncInPhase(TimePoint expectedVsyncTime, Fps frameRate) const;
 
@@ -376,25 +402,15 @@ public:
     }
 
     // Returns true if the follower's refresh rate is close to the pacesetter's.
-    bool isLockstepFollower(PhysicalDisplayId) const EXCLUDES(mDisplayLock);
+    bool isLockstepFollower(DisplayIdVariant) const EXCLUDES(mDisplayLock);
 
-    Fps getNextFrameInterval(PhysicalDisplayId, TimePoint currentExpectedPresentTime) const
+    Fps getNextFrameInterval(DisplayIdVariant, TimePoint currentExpectedPresentTime) const
             EXCLUDES(mDisplayLock);
 
     // Returns the framerate of the layer with the given sequence ID
     float getLayerFramerate(nsecs_t now, int32_t id) const {
         return mLayerHistory.getLayerFramerate(now, id);
     }
-
-// QTI_BEGIN: 2023-04-17: Display: sf: Add support for thermal fps
-    void qtiUpdateThermalFps(float fps);
-// QTI_END: 2023-04-17: Display: sf: Add support for thermal fps
-// QTI_BEGIN: 2024-02-29: Display: sf: consider smomo vote for content detection
-    void qtiUpdateSmoMoRefreshRateVote(std::map<int, int>& refresh_rate_votes);
-// QTI_END: 2024-02-29: Display: sf: consider smomo vote for content detection
-// QTI_BEGIN: 2025-02-12: Display: sf: avoid smomo override when game frame rate override is present
-    bool isGameFrameRateOverridePresent();
-// QTI_END: 2025-02-12: Display: sf: avoid smomo override when game frame rate override is present
 
     // Returns true if frame rate overrides has changed.
     bool updateFrameRateOverrides(GlobalSignals, Fps displayRefreshRate) EXCLUDES(mPolicyLock);
@@ -455,7 +471,7 @@ private:
     };
 
     void promotePacesetterDisplay(PromotionParams,
-                                  std::optional<PhysicalDisplayId> pacesetterId = std::nullopt)
+                                  std::optional<DisplayIdVariant> pacesetterId = std::nullopt)
             REQUIRES(kMainThreadContext) EXCLUDES(mDisplayLock);
 
     void applyNewVsyncSchedule(std::shared_ptr<VsyncSchedule>) EXCLUDES(mDisplayLock);
@@ -466,8 +482,11 @@ private:
     void demotePacesetterDisplay(PromotionParams) REQUIRES(kMainThreadContext)
             EXCLUDES(mDisplayLock, mPolicyLock);
 
-    void registerDisplayInternal(PhysicalDisplayId, ui::DisplayConnectionType,
-                                 RefreshRateSelectorPtr, VsyncSchedulePtr)
+    void updateVirtualDisplayRatesLocked() REQUIRES(kMainThreadContext, mDisplayLock);
+
+    void registerDisplayInternal(DisplayIdVariant, std::optional<ui::DisplayConnectionType>,
+                                 RefreshRateSelectorPtr, VsyncSchedulePtr,
+                                 Fps virtualDisplayRequestedRefreshRate)
             REQUIRES(kMainThreadContext) EXCLUDES(mDisplayLock);
 
     struct Policy;
@@ -501,13 +520,13 @@ private:
         }
     };
 
-    using DisplayModeChoiceMap = ui::PhysicalDisplayMap<PhysicalDisplayId, DisplayModeChoice>;
+    using DisplayModeChoiceMap = ui::DisplayMap<DisplayIdVariant, DisplayModeChoice>;
 
     // See mDisplayLock for thread safety.
     DisplayModeChoiceMap chooseDisplayModes() const
             REQUIRES(mPolicyLock, mDisplayLock, kMainThreadContext);
 
-    GlobalSignals makeGlobalSignals(PhysicalDisplayId) const REQUIRES(mPolicyLock);
+    GlobalSignals makeGlobalSignals(DisplayIdVariant) const REQUIRES(mPolicyLock);
 
     bool updateFrameRateOverridesLocked(GlobalSignals, Fps displayRefreshRate)
             REQUIRES(mPolicyLock);
@@ -524,7 +543,7 @@ private:
     void emitPacesetterModeChangeIfNeeded() REQUIRES(mPolicyLock) EXCLUDES(mDisplayLock);
 
     // IEventThreadCallback overrides
-    bool throttleVsync(TimePoint, uid_t) override;
+    bool throttleVsync(TimePoint, uid_t, const std::shared_ptr<VsyncSchedule>& = nullptr) override;
     // Get frame interval
     Period getVsyncPeriod(uid_t) override EXCLUDES(mDisplayLock);
     void onExpectedPresentTimePosted(TimePoint expectedPresentTime) override EXCLUDES(mDisplayLock);
@@ -540,14 +559,14 @@ private:
     // NOTE: If displays with highest refresh rates have roughly equal refresh rates,
     // and the current pacesetter is among them, then the current pacesetter will remain the
     // pacesetter.
-    PhysicalDisplayId selectPacesetterDisplay(
-            std::optional<PhysicalDisplayId> desiredPacesetterId = std::nullopt) const
+    DisplayIdVariant selectPacesetterDisplay(
+            std::optional<DisplayIdVariant> desiredPacesetterId = std::nullopt) const
             REQUIRES(kMainThreadContext) EXCLUDES(mDisplayLock);
-    PhysicalDisplayId selectPacesetterDisplayLocked(
-            std::optional<PhysicalDisplayId> desiredPacesetterId) const
+    DisplayIdVariant selectPacesetterDisplayLocked(
+            std::optional<DisplayIdVariant> desiredPacesetterId = std::nullopt) const
             REQUIRES(kMainThreadContext, mDisplayLock);
 
-    bool isLockstepFollowerLocked(PhysicalDisplayId) const
+    bool isLockstepFollowerLocked(DisplayIdVariant) const
             REQUIRES(mDisplayLock, kMainThreadContext);
 
     // Returns true if any powered on display is capable of switching modes.
@@ -594,38 +613,47 @@ private:
     using FrameTargeterPtr = std::unique_ptr<FrameTargeter>;
 
     struct Display {
-        Display(PhysicalDisplayId displayId, ui::DisplayConnectionType connectionType,
+        Display(DisplayIdVariant displayId, std::optional<ui::DisplayConnectionType> connectionType,
                 RefreshRateSelectorPtr selectorPtr, VsyncSchedulePtr schedulePtr,
-                FeatureFlags features)
+                FeatureFlags features, Fps virtualDisplayRequestedRefreshRate)
               : displayId(displayId),
                 connectionType(connectionType),
                 selectorPtr(std::move(selectorPtr)),
                 schedulePtr(std::move(schedulePtr)),
-                targeterPtr(std::make_unique<FrameTargeter>(displayId, features)) {}
+                targeterPtr(std::make_unique<FrameTargeter>(displayId, features)),
+                // Physical displays start OFF until setPowerMode(ON) is received.
+                // Virtual displays are created ON by default in SurfaceFlinger.
+                powerMode(isVirtualDisplayId(displayId) ? hal::PowerMode::ON : hal::PowerMode::OFF),
+                virtualDisplayRequestedRefreshRate(virtualDisplayRequestedRefreshRate) {}
 
-        const PhysicalDisplayId displayId;
-        const ui::DisplayConnectionType connectionType;
+        const DisplayIdVariant displayId;
+        // Virtual displays have std::nullopt for connectionType.
+        const std::optional<ui::DisplayConnectionType> connectionType;
 
         // Effectively const except in move constructor.
         RefreshRateSelectorPtr selectorPtr;
         VsyncSchedulePtr schedulePtr;
         FrameTargeterPtr targeterPtr;
 
-        hal::PowerMode powerMode = hal::PowerMode::OFF;
+        hal::PowerMode powerMode;
         bool isModeChangePending = false;
+        const Fps virtualDisplayRequestedRefreshRate;
     };
 
     using DisplayRef = std::reference_wrapper<Display>;
     using ConstDisplayRef = std::reference_wrapper<const Display>;
 
-    ui::PhysicalDisplayMap<PhysicalDisplayId, Display> mDisplays GUARDED_BY(mDisplayLock)
+    ui::DisplayMap<DisplayIdVariant, Display> mDisplays GUARDED_BY(mDisplayLock)
             GUARDED_BY(kMainThreadContext);
 
     // May be read from any thread, but must only be written from the main thread.
-    ftl::Optional<PhysicalDisplayId> mPacesetterDisplayId GUARDED_BY(mDisplayLock);
+    ftl::Optional<DisplayIdVariant> mPacesetterDisplayId GUARDED_BY(mDisplayLock);
 
-    ftl::Optional<PhysicalDisplayId> mForcedPacesetterDisplayId GUARDED_BY(mDisplayLock)
+    ftl::Optional<DisplayIdVariant> mForcedPacesetterDisplayId GUARDED_BY(mDisplayLock)
             GUARDED_BY(kMainThreadContext);
+
+    void setVsyncConfiguration(const FrameRateMode&, std::unique_ptr<VsyncConfiguration>)
+            EXCLUDES(mVsyncConfigLock);
 
     ftl::Optional<DisplayRef> pacesetterDisplayLocked() REQUIRES(mDisplayLock) {
         return static_cast<const Scheduler*>(this)->pacesetterDisplayLocked().transform(
@@ -634,7 +662,7 @@ private:
 
     ftl::Optional<ConstDisplayRef> pacesetterDisplayLocked() const REQUIRES(mDisplayLock) {
         ftl::FakeGuard guard(kMainThreadContext);
-        return mPacesetterDisplayId.and_then([this](PhysicalDisplayId pacesetterId)
+        return mPacesetterDisplayId.and_then([this](DisplayIdVariant pacesetterId)
                                                      REQUIRES(mDisplayLock, kMainThreadContext) {
                                                          return mDisplays.get(pacesetterId);
                                                      });
@@ -657,7 +685,7 @@ private:
                 .value();
     }
 
-    RefreshRateSelectorPtr selectorPtrLocked(PhysicalDisplayId displayId) const
+    RefreshRateSelectorPtr selectorPtrLocked(DisplayIdVariant displayId) const
             REQUIRES(mDisplayLock) {
         ftl::FakeGuard guard(kMainThreadContext);
         return mDisplays.get(displayId)
@@ -670,9 +698,9 @@ private:
     }
 
     ConstVsyncSchedulePtr getVsyncScheduleLocked(
-            std::optional<PhysicalDisplayId> = std::nullopt) const REQUIRES(mDisplayLock);
+            std::optional<DisplayIdVariant> = std::nullopt) const REQUIRES(mDisplayLock);
 
-    VsyncSchedulePtr getVsyncScheduleLocked(std::optional<PhysicalDisplayId> idOpt = std::nullopt)
+    VsyncSchedulePtr getVsyncScheduleLocked(std::optional<DisplayIdVariant> idOpt = std::nullopt)
             REQUIRES(mDisplayLock) {
         return std::const_pointer_cast<VsyncSchedule>(
                 static_cast<const Scheduler*>(this)->getVsyncScheduleLocked(idOpt));
@@ -680,17 +708,18 @@ private:
 
     struct Policy {
         // Policy for choosing the display mode.
-        LayerHistory::Summary contentRequirements;
-        ui::PhysicalDisplayMap<PhysicalDisplayId, TimerState> idleTimers;
+        LayerHistory::Summary contentRequirementsBuggy;
+        ContentRequirements contentRequirementsWithFix;
+        TimerState idleTimer;
         TouchState touch = TouchState::Inactive;
         ui::PhysicalDisplayMap<PhysicalDisplayId, TimerState> displayPowerTimers;
         ui::PhysicalDisplayMap<PhysicalDisplayId, hal::PowerMode> displayPowerModes;
 
         // Chosen display mode.
-        std::unordered_map<PhysicalDisplayId, ftl::Optional<FrameRateMode>> modeOpt;
+        std::unordered_map<DisplayIdVariant, ftl::Optional<FrameRateMode>> modeOpt;
 
         // Display mode of latest emitted event.
-        std::unordered_map<PhysicalDisplayId, std::optional<FrameRateMode>> emittedModeOpt;
+        std::unordered_map<DisplayIdVariant, std::optional<FrameRateMode>> emittedModeOpt;
     } mPolicy GUARDED_BY(mPolicyLock);
 
     std::mutex mChoreographerLock;
@@ -712,11 +741,6 @@ private:
     SmallAreaDetectionAllowMappings mSmallAreaDetectionAllowMappings;
 
     std::atomic<std::optional<TimePoint>> mDebugPresentDelay;
-
-// QTI_BEGIN: 2023-04-17: Display: sf: Add support for thermal fps
-    // Cache thermal Fps, and limit to the given level
-    float mQtiThermalFps = 90.0f;
-// QTI_END: 2023-04-17: Display: sf: Add support for thermal fps
 
     std::unique_ptr<android::Clock> mClock = std::make_unique<SteadyClock>();
 };

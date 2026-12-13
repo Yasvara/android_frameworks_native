@@ -33,6 +33,7 @@
 #include <cutils/compiler.h>
 #include <cutils/properties.h>
 #include <ftl/concat.h>
+#include <ftl/small_set.h>
 #include <ftl/small_vector.h>
 #include <utils/Log.h>
 
@@ -60,7 +61,7 @@ VSyncPredictor::VSyncPredictor(std::unique_ptr<Clock> clock, ftl::NonNull<Displa
                                size_t historySize, size_t minimumSamplesForPrediction,
                                uint32_t outlierTolerancePercent)
       : mClock(std::move(clock)),
-        mId(modePtr->getPhysicalDisplayId()),
+        mId(modePtr->getDisplayIdVariant()),
         mTraceOn(property_get_bool("debug.sf.vsp_trace", false)),
         kHistorySize(historySize),
         kMinimumSamplesForPrediction(minimumSamplesForPrediction),
@@ -77,7 +78,8 @@ inline void VSyncPredictor::traceInt64If(const char* name, int64_t value) const 
 }
 
 inline void VSyncPredictor::traceInt64(const char* name, int64_t value) const {
-    SFTRACE_INT64(ftl::Concat(ftl::truncated<14>(name), " ", mId.value).c_str(), value);
+    SFTRACE_INT64(ftl::Concat(ftl::truncated<14>(name), " ", asDisplayId(mId).value).c_str(),
+                  value);
 }
 
 inline size_t VSyncPredictor::next(size_t i) const {
@@ -96,16 +98,15 @@ VSyncPredictor::ValidationResult VSyncPredictor::validate(nsecs_t timestamp) con
         return ValidationResult::kAccepted;
     }
 
+    const auto period = idealPeriod();
     const auto aValidTimestamp = mTimestamps[mLastTimestampIndex];
-    const auto percent =
-            (timestamp - aValidTimestamp) % idealPeriod() * kMaxPercent / idealPeriod();
+    const auto percent = (timestamp - aValidTimestamp) % period * kMaxPercent / period;
     if (percent >= kOutlierTolerancePercent &&
         percent <= (kMaxPercent - kOutlierTolerancePercent)) {
         SFTRACE_FORMAT_INSTANT("timestamp not aligned with model. aValidTimestamp %.2fms ago"
                                ", timestamp %.2fms ago, idealPeriod=%.2 percent=%d",
                                (mClock->now() - aValidTimestamp) / 1e6f,
-                               (mClock->now() - timestamp) / 1e6f,
-                               idealPeriod() / 1e6f, percent);
+                               (mClock->now() - timestamp) / 1e6f, period / 1e6f, percent);
         return ValidationResult::kRejected;
     }
 
@@ -120,13 +121,59 @@ VSyncPredictor::ValidationResult VSyncPredictor::validate(nsecs_t timestamp) con
                 }
                 return diffA < diffB;
             });
-    const auto distancePercent = std::abs(*iter - timestamp) * kMaxPercent / idealPeriod();
+    const auto distancePercent = std::abs(*iter - timestamp) * kMaxPercent / period;
     if (distancePercent < kOutlierTolerancePercent) {
         // duplicate timestamp
-        SFTRACE_FORMAT_INSTANT("duplicate timestamp");
+        SFTRACE_INSTANT("duplicate timestamp");
         return ValidationResult::kDuplicate;
     }
     return ValidationResult::kAccepted;
+}
+
+VSyncPredictor::LastVsyncStatus VSyncPredictor::validateLastVsync(nsecs_t timestamp) {
+    SFTRACE_CALL();
+    // After a long idle period, the recent timestamps are no longer relevant.
+    if (mRecentTimestamps.size() != 0 &&
+        timestamp - mRecentTimestamps.back() > kPredictorThreshold.ns()) {
+        mRecentTimestamps.clear();
+    }
+
+    if (mRecentTimestamps.size() == 0) {
+        mRecentTimestamps.next() = timestamp;
+        SFTRACE_INSTANT("timestamp valid (first)");
+        return LastVsyncStatus::Accepted;
+    }
+
+    const auto period = idealPeriod();
+
+    // Duplicated detection: prevent multiple pulses from the same vsync event
+    // being treated as a base.
+    for (size_t i = 0; i < mRecentTimestamps.size(); i++) {
+        const auto diff = std::abs(timestamp - mRecentTimestamps[i]);
+        if (diff * kMaxPercent / period < kOutlierTolerancePercent) {
+            return LastVsyncStatus::Duplicated;
+        }
+    }
+
+    // A new timestamp is accepted as the new base if the difference between it
+    // and either of the last two timestamps is an integer multiple of the
+    // vsync period.
+    bool isAligned = false;
+    for (size_t i = 0; i < mRecentTimestamps.size(); i++) {
+        const auto diff = std::abs(timestamp - mRecentTimestamps[i]);
+        const auto percent = diff % period * kMaxPercent / period;
+        if (percent < kOutlierTolerancePercent ||
+            percent > (kMaxPercent - kOutlierTolerancePercent)) {
+            isAligned = true;
+            break;
+        }
+    }
+
+    // Maintain a window of the two most recent incoming timestamps,
+    // regardless of whether they were accepted as a "Base for prediction".
+    mRecentTimestamps.next() = timestamp;
+
+    return isAligned ? LastVsyncStatus::Accepted : LastVsyncStatus::Unaligned;
 }
 
 nsecs_t VSyncPredictor::currentPeriod() const {
@@ -148,6 +195,48 @@ bool VSyncPredictor::addVsyncTimestamp(nsecs_t timestamp) {
 
     std::lock_guard lock(mMutex);
 
+    return ((FlagManager::getInstance().use_last_vsync_predict() ||
+             FlagManager::getInstance().use_last_vsync_predict_v2()) &&
+            kHistorySize <= 2)
+            ? updateOneSampleModel(timestamp)
+            : updateRegressionModel(timestamp);
+}
+
+bool VSyncPredictor::updateOneSampleModel(nsecs_t timestamp) {
+    // The first hardware vsync pulse after idle can drift. We collect a second pulse
+    // to establish a stable baseline before allowing hardware vsync to be disabled,
+    // though predictions remain anchored only to the latest pulse.
+    const auto status = validateLastVsync(timestamp);
+    if (status != LastVsyncStatus::Accepted) {
+        if (status == LastVsyncStatus::Duplicated) {
+            SFTRACE_INSTANT("duplicate timestamp");
+        } else {
+            SFTRACE_INSTANT("timestamp rejected");
+        }
+        return false;
+    }
+
+    if (mTimestamps.size() != kHistorySize) {
+        mTimestamps.push_back(timestamp);
+        mLastTimestampIndex = next(mLastTimestampIndex);
+    } else {
+        mLastTimestampIndex = next(mLastTimestampIndex);
+        mTimestamps[mLastTimestampIndex] = timestamp;
+    }
+
+    traceInt64If("VSP-ts", timestamp);
+    traceInt64("VSP-numSamples", static_cast<int64_t>(mTimestamps.size()));
+    mOldestVsync = timestamp;
+
+    // Anchor the model to the latest pulse and trust that hardware is running at the ideal period.
+    // Setting intercept to 0 ensures that the next prediction is exactly: last_pulse +
+    // ideal_period.
+    mActiveModel = {idealPeriod(), 0};
+    mRateMap[idealPeriod()] = mActiveModel;
+    return true;
+}
+
+bool VSyncPredictor::updateRegressionModel(nsecs_t timestamp) {
     const auto validationResult = validate(timestamp);
     if (validationResult != ValidationResult::kAccepted) {
         // A duplicate of a sample already in a trained ring is the same pulse seen
@@ -290,8 +379,8 @@ bool VSyncPredictor::addVsyncTimestamp(nsecs_t timestamp) {
     mActiveModel = {anticipatedPeriod, intercept};
     it->second = mActiveModel;
 
-    ALOGV("model update ts %" PRIu64 ": %" PRId64 " slope: %" PRId64 " intercept: %" PRId64,
-          mId.value, timestamp, anticipatedPeriod, intercept);
+    ALOGV("model update ts %s: %" PRId64 " slope: %" PRId64 " intercept: %" PRId64,
+          to_string(mId).c_str(), timestamp, anticipatedPeriod, intercept);
     return true;
 }
 
@@ -469,22 +558,26 @@ bool VSyncPredictor::isVSyncInPhase(nsecs_t timePoint, Fps frameRate) {
     }
 
     std::lock_guard lock(mMutex);
-    const auto model = getVSyncPredictionModelLocked();
-    const nsecs_t period = model.slope;
-    const nsecs_t justBeforeTimePoint = timePoint - period / 2;
-    const auto now = TimePoint::fromNs(mClock->now());
-    const auto vsync = snapToVsync(justBeforeTimePoint);
+    return queryTimelineLocked(timePoint, [&](VsyncTimeline& timeline, Model model, nsecs_t vsync) {
+        return timeline.isVSyncInPhase(model, vsync, frameRate);
+    });
+}
 
-    purgeTimelines(now);
-
-    for (auto& timeline : mTimelines) {
-        if (timeline.isWithin(TimePoint::fromNs(vsync)) == VsyncTimeline::VsyncOnTimeline::Unique) {
-            return timeline.isVSyncInPhase(model, vsync, frameRate);
-        }
+static std::unordered_map<uid_t, Fps> toFrameRateOverrideMap(
+        const std::vector<FrameRateOverride>& overrides) {
+    std::unordered_map<uid_t, Fps> map;
+    for (const auto& frOverride : overrides) {
+        map.emplace(frOverride.uid, Fps::fromValue(frOverride.frameRateHz));
     }
+    return map;
+}
 
-    // The last timeline should always be valid
-    return mTimelines.back().isVSyncInPhase(model, vsync, frameRate);
+bool VSyncPredictor::isVsyncValid(TimePoint expectedVsyncTime, uid_t uid) {
+    std::lock_guard lock(mMutex);
+    return queryTimelineLocked(expectedVsyncTime.ns(),
+                               [&](VsyncTimeline& timeline, Model model, nsecs_t vsync) {
+                                   return timeline.isVsyncValid(model, vsync, uid);
+                               });
 }
 
 void VSyncPredictor::setRenderRate(Fps renderRate, bool applyImmediately,
@@ -496,6 +589,11 @@ void VSyncPredictor::setRenderRate(Fps renderRate, bool applyImmediately,
     mRenderRateOpt = renderRate;
     const auto renderPeriodDelta =
             prevRenderRate ? prevRenderRate->getPeriodNsecs() - renderRate.getPeriodNsecs() : 0;
+
+    auto overrideMap = FlagManager::getInstance().bugfix_vsync_predictor_phase_mismatch()
+            ? toFrameRateOverrideMap(frameRateOverrides)
+            : std::unordered_map<uid_t, Fps>{};
+
     if (applyImmediately) {
         SFTRACE_FORMAT_INSTANT("applyImmediately");
         while (mTimelines.size() > 1) {
@@ -503,6 +601,9 @@ void VSyncPredictor::setRenderRate(Fps renderRate, bool applyImmediately,
         }
 
         mTimelines.front().setRenderRate(renderRate);
+        if (FlagManager::getInstance().bugfix_vsync_predictor_phase_mismatch()) {
+            mTimelines.front().setFrameRateOverrides(std::move(overrideMap));
+        }
         return;
     }
 
@@ -512,17 +613,39 @@ void VSyncPredictor::setRenderRate(Fps renderRate, bool applyImmediately,
         SFTRACE_FORMAT_INSTANT("newRenderRateIsHigher");
         mTimelines.clear();
         mLastCommittedVsync = TimePoint::fromNs(0);
-        mTimelines.emplace_back(mLastCommittedVsync, mIdealPeriod, renderRate);
+        mTimelines.emplace_back(mLastCommittedVsync, mIdealPeriod, renderRate,
+                                std::move(overrideMap));
     } else {
         mTimelines.back().freeze(getVSyncPredictionModelLocked(), mLastCommittedVsync,
                                  frameRateOverrides);
-        mTimelines.emplace_back(*(mTimelines.back().validUntil()), mIdealPeriod, renderRate);
+        mTimelines.emplace_back(*(mTimelines.back().validUntil()), mIdealPeriod, renderRate,
+                                std::move(overrideMap));
     }
     purgeTimelines(TimePoint::fromNs(mClock->now()));
 }
 
+void VSyncPredictor::setFrameRateOverrides(std::vector<FrameRateOverride> frameRateOverrides) {
+    if (!FlagManager::getInstance().bugfix_vsync_predictor_phase_mismatch()) {
+        return;
+    }
+    std::lock_guard lock(mMutex);
+    mTimelines.back().setFrameRateOverrides(toFrameRateOverrideMap(frameRateOverrides));
+}
+
+bool VSyncPredictor::VsyncTimeline::isVsyncValid(Model model, nsecs_t vsync, uid_t uid) {
+    const auto it = mFrameRateOverrides.find(uid);
+    if (it == mFrameRateOverrides.end()) {
+        return true;
+    }
+    if (CC_UNLIKELY(SFTRACE_ENABLED())) {
+        SFTRACE_FORMAT("%s uid: %d vsync: %" PRId64 " frameRate: %s", __func__, uid, vsync,
+                       to_string(it->second).c_str());
+    }
+    return isVSyncInPhase(model, vsync, it->second);
+}
+
 void VSyncPredictor::setDisplayModePtr(ftl::NonNull<DisplayModePtr> modePtr) {
-    LOG_ALWAYS_FATAL_IF(mId != modePtr->getPhysicalDisplayId(),
+    LOG_ALWAYS_FATAL_IF(mId != modePtr->getDisplayIdVariant(),
                         "mode does not belong to the display");
     SFTRACE_FORMAT("%s %s", __func__, to_string(*modePtr).c_str());
     const auto timeout = modePtr->getVrrConfig()
@@ -553,10 +676,20 @@ void VSyncPredictor::setDisplayModePtr(ftl::NonNull<DisplayModePtr> modePtr) {
         mActiveModel = it->second;
     }
 
+    std::unordered_map<uid_t, Fps> frameRateOverrides;
     if (clearTimelines) {
-      mTimelines.clear();
+        if (!mTimelines.empty() &&
+            FlagManager::getInstance().bugfix_vsync_predictor_phase_mismatch()) {
+            frameRateOverrides = mTimelines.back().getFrameRateOverrides();
+        }
+        mTimelines.clear();
     }
+
     clearTimestamps(clearTimelines);
+    if (clearTimelines && FlagManager::getInstance().bugfix_vsync_predictor_phase_mismatch()) {
+        LOG_ALWAYS_FATAL_IF(mTimelines.empty());
+        mTimelines.back().setFrameRateOverrides(std::move(frameRateOverrides));
+    }
 }
 
 Duration VSyncPredictor::ensureMinFrameDurationIsKept(TimePoint expectedPresentTime,
@@ -692,24 +825,31 @@ void VSyncPredictor::clearTimestamps(bool clearTimelines) {
     mIdealPeriod = Period::fromNs(idealPeriod());
     if (mTimelines.empty()) {
         mLastCommittedVsync = TimePoint::fromNs(0);
-        mTimelines.emplace_back(mLastCommittedVsync, mIdealPeriod, mRenderRateOpt);
+        mTimelines.emplace_back(mLastCommittedVsync, mIdealPeriod, mRenderRateOpt,
+                                std::unordered_map<uid_t, Fps>{});
     } else if (clearTimelines) {
         while (mTimelines.size() > 1) {
             mTimelines.pop_front();
         }
         mTimelines.front().setRenderRate(mRenderRateOpt);
         // set mLastCommittedVsync to a valid vsync but don't commit too much in the future
-        const auto vsyncOpt = mTimelines.front().nextAnticipatedVSyncTimeFrom(
-            getVSyncPredictionModelLocked(),
-            /* minFramePeriodOpt */ std::nullopt,
-            snapToVsync(mClock->now()), MissedVsync{},
-            /* lastVsyncOpt */ std::nullopt);
+        const auto vsyncOpt =
+                mTimelines.front()
+                        .nextAnticipatedVSyncTimeFrom(getVSyncPredictionModelLocked(),
+                                                      /* minFramePeriodOpt */ std::nullopt,
+                                                      snapToVsync(mClock->now()), MissedVsync{},
+                                                      /* lastVsyncOpt */ std::nullopt);
         mLastCommittedVsync = *vsyncOpt;
     }
 }
 
 bool VSyncPredictor::needsMoreSamples() const {
     std::lock_guard lock(mMutex);
+    // Virtual Displays are synthetic. They don't generate hardware interrupts,
+    // so we don't need to wait for samples to build a prediction model.
+    if (isVirtualDisplayId(mId)) {
+        return false;
+    }
     return mTimestamps.size() < getMinSamplesRequiredForPrediction();
 }
 
@@ -773,6 +913,13 @@ VSyncTracker::HwVsyncStability VSyncPredictor::calculateVsyncStability(nsecs_t t
 void VSyncPredictor::resetModel() {
     SFTRACE_CALL();
     std::lock_guard lock(mMutex);
+    const nsecs_t now = mClock->now();
+    if (isVirtualDisplayId(mId)) {
+        mKnownTimestamp = now;
+        mOldestVsync = now;
+        mLastTimestampIndex = 0;
+    }
+
     mActiveModel = {idealPeriod(), 0};
     mRateMap[idealPeriod()] = mActiveModel;
     clearTimestamps(/* clearTimelines */ true);
@@ -797,9 +944,14 @@ void VSyncPredictor::purgeTimelines(android::TimePoint now) {
         mLastCommittedVsync.ns() + mRenderRateOpt->getPeriodNsecs() * kEnoughFramesToBreakPhase <
                 mClock->now()) {
         SFTRACE_FORMAT_INSTANT("kEnoughFramesToBreakPhase");
+        auto overrides = (!mTimelines.empty() &&
+                          FlagManager::getInstance().bugfix_vsync_predictor_phase_mismatch())
+                ? mTimelines.back().getFrameRateOverrides()
+                : std::unordered_map<uid_t, Fps>{};
         mTimelines.clear();
         mLastCommittedVsync = TimePoint::fromNs(0);
-        mTimelines.emplace_back(mLastCommittedVsync, mIdealPeriod, mRenderRateOpt);
+        mTimelines.emplace_back(mLastCommittedVsync, mIdealPeriod, mRenderRateOpt,
+                                std::move(overrides));
         return;
     }
 
@@ -821,18 +973,29 @@ auto VSyncPredictor::VsyncTimeline::makeVsyncSequence(TimePoint knownVsync)
 }
 
 VSyncPredictor::VsyncTimeline::VsyncTimeline(TimePoint knownVsync, Period idealPeriod,
-                                             std::optional<Fps> renderRateOpt)
+                                             std::optional<Fps> renderRateOpt,
+                                             std::unordered_map<uid_t, Fps> frameRateOverrides)
       : mIdealPeriod(idealPeriod),
         mRenderRateOpt(renderRateOpt),
+        mFrameRateOverrides(std::move(frameRateOverrides)),
         mLastVsyncSequence(makeVsyncSequence(knownVsync)) {}
 
 void VSyncPredictor::VsyncTimeline::freeze(Model model, TimePoint lastVsync,
                                            std::vector<FrameRateOverride> frameRateOverrides) {
     LOG_ALWAYS_FATAL_IF(mValidUntil.has_value());
-    if (!frameRateOverrides.empty() && mLastVsyncSequence) {
-        const int64_t renderRatePhase =
-                getFreezeSequencePhase(model, lastVsync, std::move(frameRateOverrides));
-        lastVsync = TimePoint::fromNs(lastVsync.ns() + model.slope * renderRatePhase);
+    if (FlagManager::getInstance().bugfix_vsync_predictor_phase_mismatch()) {
+        if (!mFrameRateOverrides.empty() && mLastVsyncSequence) {
+            const int64_t renderRatePhase =
+                    getFreezeSequencePhase(model, lastVsync.ns(), mFrameRateOverrides);
+            lastVsync = TimePoint::fromNs(lastVsync.ns() + model.slope * renderRatePhase);
+        }
+    } else {
+        if (!frameRateOverrides.empty() && mLastVsyncSequence) {
+            const int64_t renderRatePhase =
+                    getFreezeSequencePhase(model, lastVsync.ns(),
+                                           toFrameRateOverrideMap(frameRateOverrides));
+            lastVsync = TimePoint::fromNs(lastVsync.ns() + model.slope * renderRatePhase);
+        }
     }
 
     SFTRACE_FORMAT_INSTANT("renderRate %s valid for %.2f",
@@ -842,23 +1005,23 @@ void VSyncPredictor::VsyncTimeline::freeze(Model model, TimePoint lastVsync,
 }
 
 int64_t VSyncPredictor::VsyncTimeline::getFreezeSequencePhase(
-        Model model, TimePoint lastVsync, std::vector<FrameRateOverride> frameRateOverrides) {
+        Model model, nsecs_t vsync, const std::unordered_map<uid_t, Fps>& overrides) {
     static constexpr uint32_t kCapacity = 10;
-    ftl::SmallMap<Fps, ftl::Unit, kCapacity, FpsApproxEqual> overridesSet;
-    for (auto [_, frameRateHz] : frameRateOverrides) {
-        overridesSet.emplace_or_replace(Fps::fromValue(frameRateHz));
+    ftl::SmallSet<Fps, kCapacity, FpsApproxEqual> overridesSet;
+    for (auto [_, frameRate] : overrides) {
+        overridesSet.insert(frameRate);
     }
 
     const auto idealPeriodFps = Fps::fromPeriodNsecs(mIdealPeriod.ns());
 
     int64_t divisor = 1;
-    for (auto [fps, _] : overridesSet) {
+    for (Fps fps : overridesSet) {
         auto frameRateDivisor = RefreshRateSelector::getFrameRateDivisor(idealPeriodFps, fps);
         if (frameRateDivisor <= 0) continue;
         divisor = std::lcm(divisor, frameRateDivisor);
     }
 
-    const auto lastVsyncSequence = getVsyncSequenceLocked(model, lastVsync.ns());
+    const auto lastVsyncSequence = getVsyncSequenceLocked(model, vsync);
     auto seq = static_cast<int64_t>(std::ceil(static_cast<double>(lastVsyncSequence.seq) /
                                               static_cast<double>(divisor))) *
             divisor;
@@ -883,7 +1046,7 @@ std::optional<TimePoint> VSyncPredictor::VsyncTimeline::nextAnticipatedVSyncTime
         // on whether we skipped the frame (onFrameMissed) or not (onFrameBegin) we apply a
         // different fixup if we are violating the minFramePeriod.
         // There is no need to shift the vsync timeline again.
-        if (vsyncTime - missedVsync.vsync.ns() < minFramePeriodOpt->ns()) {
+        if (minFramePeriodOpt && vsyncTime - missedVsync.vsync.ns() < minFramePeriodOpt->ns()) {
             vsyncTime += missedVsync.fixup.ns();
             SFTRACE_FORMAT_INSTANT("lastFrameMissed");
         }

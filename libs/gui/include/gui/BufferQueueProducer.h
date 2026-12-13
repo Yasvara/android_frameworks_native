@@ -14,33 +14,18 @@
  * limitations under the License.
  */
 
-// QTI_BEGIN: 2023-04-02: Performance: gui: Introduce QTI Extensions in AOSP
-/* Changes from Qualcomm Innovation Center are provided under the following license:
- *
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
- * SPDX-License-Identifier: BSD-3-Clause-Center
- */
-
-// QTI_END: 2023-04-02: Performance: gui: Introduce QTI Extensions in AOSP
 #ifndef ANDROID_GUI_BUFFERQUEUEPRODUCER_H
 #define ANDROID_GUI_BUFFERQUEUEPRODUCER_H
 
 #include <android/native_window.h>
 #include <gui/AdditionalOptions.h>
 #include <gui/BufferQueueDefs.h>
+#include <atomic>
 
 #include <gui/IGraphicBufferProducer.h>
 
 namespace android {
 
-// QTI_BEGIN: 2023-04-02: Performance: gui: Introduce QTI Extensions in AOSP
-#ifdef QTI_DISPLAY_EXTENSION
-namespace libguiextension {
-class QtiBufferQueueProducerExtension;
-};
-#endif
-
-// QTI_END: 2023-04-02: Performance: gui: Introduce QTI Extensions in AOSP
 class IBinder;
 struct BufferSlot;
 
@@ -53,13 +38,6 @@ class BufferQueueProducer : public BnGraphicBufferProducer {
 public:
     friend class BufferQueue; // Needed to access binderDied
 
-// QTI_BEGIN: 2023-04-02: Performance: gui: Introduce QTI Extensions in AOSP
-#ifdef QTI_DISPLAY_EXTENSION
-    friend class libguiextension::QtiBufferQueueProducerExtension;
-    sp<libguiextension::QtiBufferQueueProducerExtension> mQtiBQPExtn;
-#endif
-
-// QTI_END: 2023-04-02: Performance: gui: Introduce QTI Extensions in AOSP
     ~BufferQueueProducer() override;
 
     virtual status_t getConfigForSurface(SurfaceConfig* outConfig) override;
@@ -240,6 +218,8 @@ public:
     status_t setProducerThrottlingEnabled(bool enabled) override;
     status_t isProducerThrottlingEnabled(bool* outEnabled) const override;
 
+    sp<gui::IBLASTBufferQueue> getBLASTBufferQueue() const override;
+
 #if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_EXTENDEDALLOCATE)
     status_t setAdditionalOptions(const std::vector<gui::AdditionalOptions>& options) override;
 #endif
@@ -261,6 +241,9 @@ protected:
 private:
     // This is required by the IBinder::DeathRecipient interface
     virtual void binderDied(const wp<IBinder>& who);
+
+    status_t connectCommonLocked(const sp<IProducerListener>& listener, int api,
+                                 bool producerControlledByApp, QueueBufferOutput* output);
 
     // Returns the slot of the next free buffer if one is available or
     // BufferQueueCore::INVALID_BUFFER_SLOT otherwise
@@ -313,12 +296,10 @@ private:
     // Take-a-ticket system for ensuring that onFrame* callbacks are called in
     // the order that frames are queued. While the BufferQueue lock
     // (mCore->mMutex) is held, a ticket is retained by the producer. After
-    // dropping the BufferQueue lock, the producer must wait on the condition
-    // variable until the current callback ticket matches its retained ticket.
-    std::mutex mCallbackMutex;
-    int mNextCallbackTicket; // Protected by mCore->mMutex
-    int mCurrentCallbackTicket; // Protected by mCallbackMutex
-    std::condition_variable mCallbackCondition;
+    // dropping the BufferQueue lock, the producer must wait atomically
+    // until the current callback ticket matches its retained ticket.
+    uint32_t mNextCallbackTicket;                 // Protected by mCore->mMutex
+    std::atomic<uint32_t> mCurrentCallbackTicket; // Atomic ticket
 
     // Sets how long dequeueBuffer or attachBuffer will block if a buffer or
     // slot is not yet available.

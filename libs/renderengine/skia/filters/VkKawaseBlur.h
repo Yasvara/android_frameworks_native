@@ -20,7 +20,7 @@ namespace android {
 namespace renderengine {
 namespace skia {
 
-class VulkanInterface;
+class VulkanDevice;
 
 /**
  * Stage 2 `re-vk` Direct Vulkan 1.3 Fullscreen-Triangle Dual-Kawase Blur Executor (`SPEC-0059`).
@@ -132,14 +132,14 @@ private:
         PFN_vkCmdDraw cmdDraw = nullptr;
     };
 
-    bool ensureInitializedLocked(VulkanInterface* vi);
+    bool ensureInitializedLocked(VulkanDevice* vd);
     void teardownLocked();
     void clearSlotCacheLocked();
     CachedSlot* getOrCreateSlotLocked(VkImage image, uint32_t width, uint32_t height);
     VkPipeline pipelineFor(uint8_t shader, uint8_t blendSrcOver) const;
 
     std::mutex mMutex;
-    VulkanInterface* mVkInterface = nullptr;
+    VulkanDevice* mVkDevice = nullptr;
     VkDevice mDevice = VK_NULL_HANDLE;
     uint32_t mQueueFamilyIndex = 0;
     bool mInitialized = false;

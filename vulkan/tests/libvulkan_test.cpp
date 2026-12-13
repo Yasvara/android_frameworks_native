@@ -1169,7 +1169,19 @@ TEST_F(AImageReaderVulkanSwapchainTest, PresentWait2Test) {
             << "VK_KHR_present_id2 or VK_KHR_present_wait2 not supported";
     }
 
-    createDeviceAndGetQueue(deviceLayers, deviceExtensions);
+    VkPhysicalDevicePresentWait2FeaturesKHR presentWait2Features = {};
+    presentWait2Features.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
+    presentWait2Features.presentWait2 = VK_TRUE;
+
+    VkPhysicalDevicePresentId2FeaturesKHR presentId2Features = {};
+    presentId2Features.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
+    presentId2Features.presentId2 = VK_TRUE;
+    presentId2Features.pNext = &presentWait2Features;
+
+    createDeviceAndGetQueue(deviceLayers, deviceExtensions,
+                            &presentId2Features);
 
     VkSurfaceCapabilitiesKHR surfaceCaps{};
     VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(mPhysicalDev, mSurface,
@@ -1194,7 +1206,8 @@ TEST_F(AImageReaderVulkanSwapchainTest, PresentWait2Test) {
     swapchainInfo.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     swapchainInfo.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     swapchainInfo.clipped = VK_TRUE;
-    swapchainInfo.flags = VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+    swapchainInfo.flags = VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR |
+                          VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
 
     VkResult res =
         vkCreateSwapchainKHR(mDevice, &swapchainInfo, nullptr, &mSwapchain);
@@ -1295,7 +1308,19 @@ TEST_F(AImageReaderVulkanSwapchainTest, PresentWait2ManyFrames) {
             << "VK_KHR_present_id2 or VK_KHR_present_wait2 not supported";
     }
 
-    createDeviceAndGetQueue(deviceLayers, deviceExtensions);
+    VkPhysicalDevicePresentWait2FeaturesKHR presentWait2Features = {};
+    presentWait2Features.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
+    presentWait2Features.presentWait2 = VK_TRUE;
+
+    VkPhysicalDevicePresentId2FeaturesKHR presentId2Features = {};
+    presentId2Features.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
+    presentId2Features.presentId2 = VK_TRUE;
+    presentId2Features.pNext = &presentWait2Features;
+
+    createDeviceAndGetQueue(deviceLayers, deviceExtensions,
+                            &presentId2Features);
 
     uint32_t presentModeCount = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(mPhysicalDev, mSurface,
@@ -1341,7 +1366,8 @@ TEST_F(AImageReaderVulkanSwapchainTest, PresentWait2ManyFrames) {
     swapchainInfo.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     swapchainInfo.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
     swapchainInfo.clipped = VK_TRUE;
-    swapchainInfo.flags = VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+    swapchainInfo.flags = VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR |
+                          VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
 
     VkResult res =
         vkCreateSwapchainKHR(mDevice, &swapchainInfo, nullptr, &mSwapchain);
@@ -1505,11 +1531,12 @@ static bool HasExtension(std::vector<VkExtensionProperties> const & extensions,
 }
 
 TEST_F(AImageReaderVulkanSwapchainTest, TestKhrFeaturesCorrectlyExposed) {
-    std::vector<char const *> instanceExtensions10 = {
+    std::vector<char const*> instanceExtensions10 = {
         VK_KHR_SURFACE_EXTENSION_NAME,
         VK_KHR_ANDROID_SURFACE_EXTENSION_NAME,
         VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
         VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+        VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
     };
 
     VkInstance instance10;
@@ -2138,6 +2165,22 @@ TEST_F(AImageReaderVulkanSwapchainTest,
     std::vector<VkExtensionProperties> availableExtensions(extensionCount);
     vkEnumerateDeviceExtensionProperties(mPhysicalDev, nullptr, &extensionCount,
                                          availableExtensions.data());
+
+    // Check if the required display timing extension is supported by the device
+    bool timingExtSupported = false;
+    for (const auto& extension : availableExtensions) {
+        if (strcmp(extension.extensionName,
+                   VK_EXT_PRESENT_TIMING_EXTENSION_NAME) == 0) {
+            timingExtSupported = true;
+            break;
+        }
+    }
+
+    if (!timingExtSupported) {
+        GTEST_SKIP() << "Vulkan extension "
+                     << VK_EXT_PRESENT_TIMING_EXTENSION_NAME
+                     << " not supported.";
+    }
 
     VkPhysicalDevicePresentId2FeaturesKHR presentId2Features = {};
     presentId2Features.sType =

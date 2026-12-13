@@ -236,6 +236,36 @@ cc_test {
     ],
 }
 
+cc_test {
+    name: "libEGL_loader_test",
+    team: "trendy_team_android_gpu",
+    srcs: [
+        "EGL/Loader_test.cpp",
+        "EGL/Loader.cpp",
+    ],
+    shared_libs: [
+        "libapexsupport",
+        "libbase",
+        "libvndksupport",
+        "libegl_flags",
+        "libdl_android",
+        "libutils",
+        "libz",
+    ],
+    static_libs: [
+        "libflagtest",
+    ],
+    include_dirs: [
+        "frameworks/native/libs/graphicsenv/include",
+    ],
+    cflags: [
+        "-DLOG_TAG=\"libEGL_loader_test\"",
+        "-Wno-error=deprecated-register",
+        "-Wno-error=unknown-attributes",
+        "-Wno-unused-variable",
+    ],
+}
+
 cc_defaults {
     name: "gles_libs_defaults",
     defaults: ["gl_libs_defaults"],
@@ -301,4 +331,16 @@ cc_library_shared {
     },
     srcs: ["GLES2/gl2.cpp"],
     cflags: ["-DLOG_TAG=\"libGLESv3\""],
+}
+
+cc_library_headers {
+    name: "libEGL_internal_headers",
+    visibility: [
+        "//frameworks/native/opengl/tests:__subpackages__",
+    ],
+    export_include_dirs: [
+        ".",
+        "EGL",
+    ],
+    host_supported: true,
 }

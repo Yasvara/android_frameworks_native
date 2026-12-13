@@ -30,9 +30,7 @@
 
 #include "FileBlobCache.h"
 
-namespace android {
-namespace uirenderer {
-namespace skiapipeline {
+namespace android::renderengine::skia {
 
 // Cache size limits.
 static const size_t maxKeySize = 2048;
@@ -334,6 +332,4 @@ void ShaderCache::onGraphiteVkFrameFlushed(std::shared_ptr<skgpu::graphite::Cont
     context->syncPipelineData(maxValueSize);
 }
 
-} /* namespace skiapipeline */
-} /* namespace uirenderer */
-} /* namespace android */
+} /* namespace android::renderengine::skia */

@@ -22,7 +22,7 @@
 #include <atomic>
 
 #include "../SkiaVkRenderEngine.h"
-#include "../VulkanInterface.h"
+#include "../VulkanDevice.h"
 #include "VkKawaseBlurSpv.h"
 
 namespace android {
@@ -116,8 +116,8 @@ void VkKawaseBlur::teardown() {
 
 void VkKawaseBlur::invalidateSlotCache() {
     std::lock_guard<std::mutex> lock(mMutex);
-    if (!mInitialized || mDevice == VK_NULL_HANDLE || !mVkInterface ||
-        !mVkInterface->isInitialized() || mVkInterface->device() != mDevice) {
+    if (!mInitialized || mDevice == VK_NULL_HANDLE || !mVkDevice ||
+        !mVkDevice->isInitialized() || mVkDevice->device() != mDevice) {
         return;
     }
     // Drain GPU work before KawaseBlurDualFilterV2 synchronously destroys the underlying
@@ -158,8 +158,8 @@ void VkKawaseBlur::clearSlotCacheLocked() {
 
 void VkKawaseBlur::teardownLocked() {
     if (mDevice == VK_NULL_HANDLE) return;
-    const bool deviceAlive = (mVkInterface && mVkInterface->isInitialized() &&
-                              mVkInterface->device() == mDevice);
+    const bool deviceAlive = (mVkDevice && mVkDevice->isInitialized() &&
+                              mVkDevice->device() == mDevice);
     if (deviceAlive) {
         if (mFn.deviceWaitIdle) {
             mFn.deviceWaitIdle(mDevice);
@@ -217,22 +217,22 @@ void VkKawaseBlur::teardownLocked() {
     mSlotDescSetCursor = 0;
     mSlotEvictCursor = 0;
     mDevice = VK_NULL_HANDLE;
-    mVkInterface = nullptr;
+    mVkDevice = nullptr;
     mInitialized = false;
 }
 
-bool VkKawaseBlur::ensureInitializedLocked(VulkanInterface* vi) {
+bool VkKawaseBlur::ensureInitializedLocked(VulkanDevice* vd) {
     if (mInitialized) {
-        return mVkInterface == vi && vi->isInitialized() && vi->device() == mDevice;
+        return mVkDevice == vd && vd->isInitialized() && vd->device() == mDevice;
     }
-    if (mInitFailed || !vi || !vi->isInitialized() || !vi->getProc()) {
+    if (mInitFailed || !vd || !vd->isInitialized() || !vd->getProc()) {
         return false;
     }
 
-    mVkInterface = vi;
-    mDevice = vi->device();
-    mQueueFamilyIndex = vi->queueFamilyIndex();
-    const auto& getProc = vi->getProc();
+    mVkDevice = vd;
+    mDevice = vd->device();
+    mQueueFamilyIndex = vd->queueFamilyIndex();
+    const auto getProc = vd->getProc();
 
 #define LOAD_VK(field, name)                                                                  \
     do {                                                                                      \
@@ -660,8 +660,8 @@ sk_sp<SkImage> VkKawaseBlur::execute(SkiaGpuContext* context, const sk_sp<SkImag
         return nullptr;
     }
 
-    VulkanInterface* vi = SkiaVkRenderEngine::getUnprotectedVulkanInterface();
-    if (!vi || !vi->isInitialized()) {
+    VulkanDevice* vd = SkiaVkRenderEngine::getUnprotectedVulkanDevice();
+    if (!vd || !vd->isInitialized()) {
         return nullptr;
     }
 
@@ -671,7 +671,7 @@ sk_sp<SkImage> VkKawaseBlur::execute(SkiaGpuContext* context, const sk_sp<SkImag
     }
 
     std::lock_guard<std::mutex> lock(mMutex);
-    if (!ensureInitializedLocked(vi)) {
+    if (!ensureInitializedLocked(vd)) {
         return nullptr;
     }
 

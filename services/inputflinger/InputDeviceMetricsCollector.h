@@ -108,6 +108,8 @@ public:
                                 std::chrono::nanoseconds usageSessionTimeout);
 
     void notifyInputDevicesChanged(const NotifyInputDevicesChangedArgs& args) override;
+    void notifyWindowInfos(const NotifyWindowInfosArgs& args) override;
+    void notifyDisplayTopology(NotifyDisplayTopologyArgs&& args) override;
     void notifyKey(const NotifyKeyArgs& args) override;
     void notifyMotion(const NotifyMotionArgs& args) override;
     void notifySwitch(const NotifySwitchArgs& args) override;
@@ -156,9 +158,6 @@ private:
 
     private:
         struct UsageSession {
-            UsageSession() {};
-            UsageSession(std::chrono::nanoseconds s, std::chrono::nanoseconds e) :
-                start(s), end(s) {}
             std::chrono::nanoseconds start{};
             std::chrono::nanoseconds end{};
         };
