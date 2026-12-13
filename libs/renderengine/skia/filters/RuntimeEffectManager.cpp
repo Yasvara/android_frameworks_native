@@ -155,7 +155,7 @@ void RuntimeEffectManager::dump(std::string& result) {
     {
         // Note: rework this locking if other guarded state is dumped in the future!
         std::lock_guard lock(mMutex);
-        orderedLinearEffects = std::vector<shaders::LinearEffect>(mLinearEffectMap.size());
+        orderedLinearEffects.reserve(mLinearEffectMap.size());
         for (const auto& [linearEffect, _] : mLinearEffectMap) {
             orderedLinearEffects.push_back(linearEffect);
         }

@@ -57,6 +57,15 @@ VulkanInterface::createSkiaVulkanBackendContext(bool threadSafeVMA) {
 };
 
 VkSemaphore VulkanInterface::createExportableSemaphore() {
+    {
+        std::lock_guard<std::mutex> lock(mSemaphorePoolMutex);
+        if (!mExportableSemaphorePool.empty()) {
+            VkSemaphore semaphore = mExportableSemaphorePool.back();
+            mExportableSemaphorePool.pop_back();
+            return semaphore;
+        }
+    }
+
     VkExportSemaphoreCreateInfo exportInfo;
     exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
     exportInfo.pNext = nullptr;
@@ -125,7 +134,21 @@ int VulkanInterface::exportSemaphoreSyncFd(VkSemaphore semaphore) {
     return res;
 }
 
+void VulkanInterface::releaseExportableSemaphore(VkSemaphore semaphore) {
+    if (semaphore == VK_NULL_HANDLE) return;
+    std::lock_guard<std::mutex> lock(mSemaphorePoolMutex);
+    if (mDevice == VK_NULL_HANDLE) return;
+    if (mExportableSemaphorePool.size() < kMaxPooledExportableSemaphores) {
+        mExportableSemaphorePool.push_back(semaphore);
+        return;
+    }
+    mFuncs.vkDestroySemaphore(mDevice, semaphore, nullptr);
+}
+
 void VulkanInterface::destroySemaphore(VkSemaphore semaphore) {
+    if (semaphore == VK_NULL_HANDLE) return;
+    std::lock_guard<std::mutex> lock(mSemaphorePoolMutex);
+    if (mDevice == VK_NULL_HANDLE) return;
     mFuncs.vkDestroySemaphore(mDevice, semaphore, nullptr);
 }
 
@@ -592,6 +615,11 @@ void VulkanInterface::teardown() {
     // Core resources that must be destroyed using Vulkan functions.
     if (mDevice != VK_NULL_HANDLE) {
         mFuncs.vkDeviceWaitIdle(mDevice);
+        std::lock_guard<std::mutex> lock(mSemaphorePoolMutex);
+        for (VkSemaphore semaphore : mExportableSemaphorePool) {
+            mFuncs.vkDestroySemaphore(mDevice, semaphore, nullptr);
+        }
+        mExportableSemaphorePool.clear();
         mFuncs.vkDestroyDevice(mDevice, nullptr);
         mDevice = VK_NULL_HANDLE;
     }

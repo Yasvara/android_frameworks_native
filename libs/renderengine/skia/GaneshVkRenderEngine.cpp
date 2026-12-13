@@ -27,6 +27,8 @@
 #include <log/log_main.h>
 #include <sync/sync.h>
 
+#include <atomic>
+
 namespace android::renderengine::skia {
 
 using base::StringAppendF;
@@ -48,10 +50,29 @@ std::unique_ptr<GaneshVkRenderEngine> GaneshVkRenderEngine::create(
     }
 }
 
+namespace {
+struct ExportableSemaphoreRef {
+    VulkanInterface& vulkanInterface;
+    VkSemaphore semaphore;
+    std::atomic<int> refs{2};
+    std::atomic<bool> recyclable{false};
+
+    void unref() {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (recyclable.load(std::memory_order_acquire)) {
+                vulkanInterface.releaseExportableSemaphore(semaphore);
+            } else {
+                vulkanInterface.destroySemaphore(semaphore);
+            }
+            delete this;
+        }
+    }
+};
+} // namespace
+
 // Ganesh-specific function signature for fFinishedProc callback.
 static void unref_semaphore(void* semaphore) {
-    SkiaVkRenderEngine::DestroySemaphoreInfo* info =
-            reinterpret_cast<SkiaVkRenderEngine::DestroySemaphoreInfo*>(semaphore);
+    auto* info = reinterpret_cast<ExportableSemaphoreRef*>(semaphore);
     info->unref();
 }
 
@@ -86,37 +107,38 @@ void GaneshVkRenderEngine::waitFenceImpl(SkiaGpuContext* context, base::borrowed
 base::unique_fd GaneshVkRenderEngine::flushAndSubmit(SkiaGpuContext* context,
                                                      sk_sp<SkSurface> dstSurface) {
     sk_sp<GrDirectContext> grContext = context->grDirectContext();
-    {
-        SFTRACE_NAME("flush surface");
-        // TODO: Investigate feasibility of combining this "surface flush" into the "context flush"
-        // below.
-        auto slice = panopticon::slice(panopticon::SliceType::CG_Skia_flush);
-        context->grDirectContext()->flush(dstSurface.get());
-    }
 
     VulkanInterface& vi = getVulkanInterface(isProtected());
     VkSemaphore semaphore = vi.createExportableSemaphore();
     GrBackendSemaphore backendSemaphore = GrBackendSemaphores::MakeVk(semaphore);
 
     GrFlushInfo flushInfo;
-    DestroySemaphoreInfo* destroySemaphoreInfo = nullptr;
+    ExportableSemaphoreRef* semaphoreRef = nullptr;
     if (semaphore != VK_NULL_HANDLE) {
-        destroySemaphoreInfo = new DestroySemaphoreInfo(vi, semaphore);
+        semaphoreRef = new ExportableSemaphoreRef{vi, semaphore};
         flushInfo.fNumSemaphores = 1;
         flushInfo.fSignalSemaphores = &backendSemaphore;
         flushInfo.fFinishedProc = unref_semaphore;
-        flushInfo.fFinishedContext = destroySemaphoreInfo;
+        flushInfo.fFinishedContext = semaphoreRef;
     }
     auto slice = panopticon::slice(panopticon::SliceType::CG_Skia_submit);
-    GrSemaphoresSubmitted submitted = grContext->flush(flushInfo);
-    grContext->submit(GrSyncCpu::kNo);
+    GrSemaphoresSubmitted submitted = dstSurface ? grContext->flush(dstSurface.get(), flushInfo)
+                                                 : grContext->flush(flushInfo);
+    const bool submitOk = grContext->submit(GrSyncCpu::kNo);
     int drawFenceFd = -1;
     if (semaphore != VK_NULL_HANDLE) {
-        if (GrSemaphoresSubmitted::kYes == submitted) {
+        if (submitOk && GrSemaphoresSubmitted::kYes == submitted) {
             drawFenceFd = vi.exportSemaphoreSyncFd(semaphore);
+            // SYNC_FD export has transference semantics, resetting the semaphore payload
+            // once GPU work completes, so it is safe to recycle once both refs drop.
+            semaphoreRef->recyclable.store(drawFenceFd >= 0, std::memory_order_release);
+        } else if (submitOk && GrSemaphoresSubmitted::kNo == submitted) {
+            semaphoreRef->recyclable.store(true, std::memory_order_release);
+        } else {
+            semaphoreRef->recyclable.store(false, std::memory_order_release);
         }
-        // Now that drawFenceFd has been created, we can delete our reference to this semaphore
-        flushInfo.fFinishedProc(destroySemaphoreInfo);
+        // Now that drawFenceFd has been created, we can release our reference to this semaphore
+        flushInfo.fFinishedProc(semaphoreRef);
     }
     base::unique_fd res(drawFenceFd);
     ShaderCache::get(SkiaBackend::Ganesh).onGaneshVkFrameFlushed(grContext.get());

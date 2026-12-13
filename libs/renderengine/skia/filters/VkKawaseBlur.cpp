@@ -31,37 +31,70 @@ namespace skia {
 
 namespace {
 constexpr const char* kPropVkBlur = "persist.yasvara.re.vk_blur";
-std::atomic<uint32_t> gPropSerial{0xffffffffu};
-std::atomic<bool> gVkBlurEnabled{true};
 
 inline bool readVkBlurEnabledProp() {
-    const uint32_t cur = __system_property_area_serial();
-    if (cur == gPropSerial.load(std::memory_order_relaxed)) {
-        return gVkBlurEnabled.load(std::memory_order_relaxed);
+    thread_local const prop_info* tlPropInfo = nullptr;
+    thread_local uint32_t tlPropSerial = UINT32_MAX;
+    thread_local uint32_t tlAreaSerial = UINT32_MAX;
+    thread_local bool tlEnabled = true;
+
+    if (tlPropInfo == nullptr) {
+        const uint32_t curArea = __system_property_area_serial();
+        if (curArea == tlAreaSerial) {
+            return tlEnabled;
+        }
+        tlAreaSerial = curArea;
+        tlPropInfo = __system_property_find(kPropVkBlur);
+        if (tlPropInfo == nullptr) {
+            return tlEnabled;
+        }
+    }
+    const uint32_t curSerial = __system_property_serial(tlPropInfo);
+    if (curSerial == tlPropSerial) {
+        return tlEnabled;
     }
     char buf[PROP_VALUE_MAX] = {};
     bool enabled = true;
     if (__system_property_get(kPropVkBlur, buf) > 0) {
         enabled = (buf[0] != '0' && buf[0] != 'f' && buf[0] != 'F');
     }
-    gVkBlurEnabled.store(enabled, std::memory_order_relaxed);
-    gPropSerial.store(cur, std::memory_order_relaxed);
+    tlEnabled = enabled;
+    tlPropSerial = curSerial;
     return enabled;
 }
 
 // Self-contained teardown payload attached to Skia's command buffer finishedProc; does not
 // reference `VkKawaseBlur*`, so it stays safe even across teardown ordering.
-struct DeferredImageView {
+struct DeferredFrameResources {
     VkDevice device;
-    PFN_vkDestroyImageView destroyFn;
-    VkImageView view;
+    PFN_vkDestroyImageView destroyImageView;
+    PFN_vkDestroyFramebuffer destroyFramebuffer;
+    VkImageView inputView;
+    std::vector<VkFramebuffer> retiredFramebuffers;
+    std::vector<VkImageView> retiredViews;
 };
 
-void destroyDeferredImageView(void* ctx) {
-    auto* d = static_cast<DeferredImageView*>(ctx);
+void destroyDeferredFrameResources(void* ctx) {
+    auto* d = static_cast<DeferredFrameResources*>(ctx);
     if (d) {
-        if (d->device != VK_NULL_HANDLE && d->destroyFn && d->view != VK_NULL_HANDLE) {
-            d->destroyFn(d->device, d->view, nullptr);
+        if (d->device != VK_NULL_HANDLE) {
+            if (d->destroyFramebuffer) {
+                for (VkFramebuffer fb : d->retiredFramebuffers) {
+                    if (fb != VK_NULL_HANDLE) {
+                        d->destroyFramebuffer(d->device, fb, nullptr);
+                    }
+                }
+            }
+            if (d->destroyImageView) {
+                for (VkImageView v : d->retiredViews) {
+                    if (v != VK_NULL_HANDLE) {
+                        d->destroyImageView(d->device, v, nullptr);
+                    }
+                }
+                if (d->inputView != VK_NULL_HANDLE) {
+                    d->destroyImageView(d->device, d->inputView, nullptr);
+                }
+            }
         }
         delete d;
     }
@@ -83,9 +116,12 @@ void VkKawaseBlur::teardown() {
 
 void VkKawaseBlur::invalidateSlotCache() {
     std::lock_guard<std::mutex> lock(mMutex);
-    if (!mInitialized || !mVkInterface || !mVkInterface->isInitialized()) {
+    if (!mInitialized || mDevice == VK_NULL_HANDLE || !mVkInterface ||
+        !mVkInterface->isInitialized() || mVkInterface->device() != mDevice) {
         return;
     }
+    // Drain GPU work before KawaseBlurDualFilterV2 synchronously destroys the underlying
+    // AHB-backed VkImages (surfaces[1..3] are not tracked by Skia's command buffer).
     if (mFn.deviceWaitIdle) {
         mFn.deviceWaitIdle(mDevice);
     }
@@ -94,6 +130,15 @@ void VkKawaseBlur::invalidateSlotCache() {
 
 void VkKawaseBlur::clearSlotCacheLocked() {
     if (mDevice == VK_NULL_HANDLE) return;
+    for (const RetiredSlot& retired : mPendingRetire) {
+        if (retired.framebuffer != VK_NULL_HANDLE && mFn.destroyFramebuffer) {
+            mFn.destroyFramebuffer(mDevice, retired.framebuffer, nullptr);
+        }
+        if (retired.view != VK_NULL_HANDLE && mFn.destroyImageView) {
+            mFn.destroyImageView(mDevice, retired.view, nullptr);
+        }
+    }
+    mPendingRetire.clear();
     for (uint32_t i = 0; i < kMaxCachedSlots; ++i) {
         if (mSlotCache[i].framebuffer != VK_NULL_HANDLE && mFn.destroyFramebuffer) {
             mFn.destroyFramebuffer(mDevice, mSlotCache[i].framebuffer, nullptr);
@@ -104,6 +149,7 @@ void VkKawaseBlur::clearSlotCacheLocked() {
             mSlotCache[i].view = VK_NULL_HANDLE;
         }
         mSlotCache[i].image = VK_NULL_HANDLE;
+        mSlotCache[i].descSet = VK_NULL_HANDLE;
         mSlotCache[i].width = 0;
         mSlotCache[i].height = 0;
     }
@@ -158,12 +204,18 @@ void VkKawaseBlur::teardownLocked() {
             mSampler = VK_NULL_HANDLE;
         }
     }
+    mPendingRetire.clear();
     for (uint32_t i = 0; i < kInputSetRingSize; ++i) {
         mInputDescSets[i] = VK_NULL_HANDLE;
+    }
+    for (uint32_t i = 0; i < kSlotDescSetRingSize; ++i) {
+        mSlotDescSets[i] = VK_NULL_HANDLE;
     }
     for (uint32_t i = 0; i < kMaxCachedSlots; ++i) {
         mSlotCache[i] = {};
     }
+    mSlotDescSetCursor = 0;
+    mSlotEvictCursor = 0;
     mDevice = VK_NULL_HANDLE;
     mVkInterface = nullptr;
     mInitialized = false;
@@ -262,8 +314,8 @@ bool VkKawaseBlur::ensureInitializedLocked(VulkanInterface* vi) {
     res = mFn.createDescriptorSetLayout(mDevice, &dslCi, nullptr, &mDescSetLayout);
     if (res != VK_SUCCESS) return fail("createDescriptorSetLayout", res);
 
-    // 3. Descriptor pool + preallocated sets for all cached slots + input ring (0 allocs/frame)
-    constexpr uint32_t kTotalSets = kMaxCachedSlots + kInputSetRingSize;
+    // 3. Descriptor pool + preallocated rotating rings for slots + input (0 allocs/frame)
+    constexpr uint32_t kTotalSets = kSlotDescSetRingSize + kInputSetRingSize;
     VkDescriptorPoolSize poolSize = {};
     poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     poolSize.descriptorCount = kTotalSets;
@@ -288,11 +340,11 @@ bool VkKawaseBlur::ensureInitializedLocked(VulkanInterface* vi) {
     res = mFn.allocateDescriptorSets(mDevice, &dsAi, sets);
     if (res != VK_SUCCESS) return fail("allocateDescriptorSets", res);
 
-    for (uint32_t i = 0; i < kMaxCachedSlots; ++i) {
-        mSlotCache[i].descSet = sets[i];
+    for (uint32_t i = 0; i < kSlotDescSetRingSize; ++i) {
+        mSlotDescSets[i] = sets[i];
     }
     for (uint32_t i = 0; i < kInputSetRingSize; ++i) {
-        mInputDescSets[i] = sets[kMaxCachedSlots + i];
+        mInputDescSets[i] = sets[kSlotDescSetRingSize + i];
     }
 
     // 4. Pipeline layout with 64-byte fragment push constants
@@ -527,20 +579,15 @@ VkKawaseBlur::CachedSlot* VkKawaseBlur::getOrCreateSlotLocked(VkImage image, uin
 
     CachedSlot* slot = freeSlot;
     if (!slot) {
-        if (mFn.deviceWaitIdle) {
-            mFn.deviceWaitIdle(mDevice);
-        }
         slot = &mSlotCache[mSlotEvictCursor % kMaxCachedSlots];
         mSlotEvictCursor++;
-        if (slot->framebuffer != VK_NULL_HANDLE) {
-            mFn.destroyFramebuffer(mDevice, slot->framebuffer, nullptr);
+        if (slot->framebuffer != VK_NULL_HANDLE || slot->view != VK_NULL_HANDLE) {
+            mPendingRetire.push_back({slot->framebuffer, slot->view});
             slot->framebuffer = VK_NULL_HANDLE;
-        }
-        if (slot->view != VK_NULL_HANDLE) {
-            mFn.destroyImageView(mDevice, slot->view, nullptr);
             slot->view = VK_NULL_HANDLE;
         }
         slot->image = VK_NULL_HANDLE;
+        slot->descSet = VK_NULL_HANDLE;
     }
 
     VkImageViewCreateInfo ivCi = {};
@@ -578,6 +625,9 @@ VkKawaseBlur::CachedSlot* VkKawaseBlur::getOrCreateSlotLocked(VkImage image, uin
     imgInfo.imageView = slot->view;
     imgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
+    slot->descSet = mSlotDescSets[mSlotDescSetCursor % kSlotDescSetRingSize];
+    mSlotDescSetCursor++;
+
     VkWriteDescriptorSet write = {};
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     write.dstSet = slot->descSet;
@@ -596,8 +646,10 @@ VkKawaseBlur::CachedSlot* VkKawaseBlur::getOrCreateSlotLocked(VkImage image, uin
 sk_sp<SkImage> VkKawaseBlur::execute(SkiaGpuContext* context, const sk_sp<SkImage>& input,
                                      const sk_sp<SkSurface>* surfaces, uint32_t surfaceCount,
                                      const YasVkBlurPlan& plan) {
-    if (!isEnabled() || !context || context->supportsProtectedContent() || !input || !surfaces ||
-        plan.valid == 0 || plan.pass_count == 0 || plan.pass_count > YAS_VK_BLUR_MAX_PASSES ||
+    if (!isEnabled() || !context ||
+        context->getBackend_onlyUseForCriticalWorkarounds() != RenderEngine::SkiaBackend::Ganesh ||
+        context->supportsProtectedContent() || !input || !surfaces || plan.valid == 0 ||
+        plan.pass_count == 0 || plan.pass_count > YAS_VK_BLUR_MAX_PASSES ||
         static_cast<uint32_t>(plan.max_slot) >= surfaceCount ||
         surfaceCount > YAS_VK_BLUR_MAX_SLOTS) {
         return nullptr;
@@ -809,9 +861,25 @@ sk_sp<SkImage> VkKawaseBlur::execute(SkiaGpuContext* context, const sk_sp<SkImag
         mFn.cmdEndRenderPass(cmd);
     }
 
-    // 5. Return control to Skia and attach inputView destruction to Skia's frame completion fence
-    auto* deferred = new DeferredImageView{mDevice, mFn.destroyImageView, inputView};
-    GrDirectContexts::EndVulkanExternalRecording(grCtx.get(), destroyDeferredImageView, deferred);
+    // 5. Return control to Skia and attach inputView + retired slot handles to Skia's
+    // frame completion callback so GPU work finishes before any handle is destroyed.
+    auto* deferred = new DeferredFrameResources{
+            mDevice, mFn.destroyImageView, mFn.destroyFramebuffer, inputView, {}, {}};
+    if (!mPendingRetire.empty()) {
+        deferred->retiredFramebuffers.reserve(mPendingRetire.size());
+        deferred->retiredViews.reserve(mPendingRetire.size());
+        for (const RetiredSlot& retired : mPendingRetire) {
+            if (retired.framebuffer != VK_NULL_HANDLE) {
+                deferred->retiredFramebuffers.push_back(retired.framebuffer);
+            }
+            if (retired.view != VK_NULL_HANDLE) {
+                deferred->retiredViews.push_back(retired.view);
+            }
+        }
+        mPendingRetire.clear();
+    }
+    GrDirectContexts::EndVulkanExternalRecording(grCtx.get(), destroyDeferredFrameResources,
+                                                 deferred);
 
     // 6. Synchronize Skia's CPU-side tracked VkImageLayout for input + all touched blur surfaces
     GrBackendTextures::SetVkImageLayout(&inBeTex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);

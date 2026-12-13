@@ -23,6 +23,8 @@
 
 #include <vulkan/vulkan.h>
 
+#include <mutex>
+
 using namespace skgpu;
 
 namespace android {
@@ -47,6 +49,7 @@ public:
 
     VulkanBackendContext createSkiaVulkanBackendContext(bool threadSafeVMA);
     VkSemaphore createExportableSemaphore();
+    void releaseExportableSemaphore(VkSemaphore semaphore);
     VkSemaphore importSemaphoreFromSyncFd(int syncFd);
     int exportSemaphoreSyncFd(VkSemaphore semaphore);
     void destroySemaphore(VkSemaphore semaphore);
@@ -106,6 +109,10 @@ private:
 
     std::vector<std::string> mEnabledInstanceExtNames;
     std::vector<std::string> mEnabledDeviceExtNames;
+
+    static constexpr size_t kMaxPooledExportableSemaphores = 8;
+    std::mutex mSemaphorePoolMutex;
+    std::vector<VkSemaphore> mExportableSemaphorePool;
 };
 
 } // namespace skia

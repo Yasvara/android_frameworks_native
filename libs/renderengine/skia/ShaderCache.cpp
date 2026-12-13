@@ -233,16 +233,21 @@ void ShaderCache::store(const SkData& key, const SkData& data, const SkString& /
     if (!mSavePending && mDeferredSaveDelayMs > 0) {
         mSavePending = true;
         std::thread deferredSaveThread([this]() {
-            usleep(mDeferredSaveDelayMs * 1000); // milliseconds to microseconds
-            std::lock_guard lock(mMutex);
-            // Store file on disk if there a new shader or Vulkan pipeline cache size changed.
-            if (mCacheDirty || mNewPipelineCacheSize != mOldPipelineCacheSize) {
-                saveToDiskLocked();
-                mOldPipelineCacheSize = mNewPipelineCacheSize;
-                mTryToStorePipelineCache = false;
+            while (true) {
+                usleep(mDeferredSaveDelayMs * 1000); // milliseconds to microseconds
+                std::lock_guard lock(mMutex);
+                // Store file on disk if there is a new shader or Vulkan pipeline cache changed.
+                if (!mCacheDirty && (mNewPipelineCacheSize == kInvalidCacheSize ||
+                                     mNewPipelineCacheSize == mOldPipelineCacheSize)) {
+                    mSavePending = false;
+                    return;
+                }
+                if (mNewPipelineCacheSize != kInvalidCacheSize) {
+                    mOldPipelineCacheSize = mNewPipelineCacheSize;
+                }
                 mCacheDirty = false;
+                saveToDiskLocked();
             }
-            mSavePending = false;
         });
         deferredSaveThread.detach();
     }
@@ -290,6 +295,7 @@ void ShaderCache::graphiteStore(const SkData& key, const SkData& data, bool isPr
 }
 
 void ShaderCache::onGaneshVkFrameFlushed(GrDirectContext* context) {
+    static constexpr auto kMinPipelineCacheStoreInterval = std::chrono::seconds(10);
     {
         mMutex.lock_shared();
         if (!mInitialized || !mTryToStorePipelineCache) {
@@ -298,8 +304,21 @@ void ShaderCache::onGaneshVkFrameFlushed(GrDirectContext* context) {
         }
         mMutex.unlock_shared();
     }
+    const auto now = std::chrono::steady_clock::now();
+    if (mLastPipelineCacheStoreTime.time_since_epoch().count() != 0 &&
+        (now - mLastPipelineCacheStoreTime) < kMinPipelineCacheStoreInterval) {
+        return;
+    }
+    {
+        std::lock_guard lock(mMutex);
+        if (!mInitialized || !mTryToStorePipelineCache) {
+            return;
+        }
+        mTryToStorePipelineCache = false;
+    }
+    mLastPipelineCacheStoreTime = now;
     mInStoreVkPipelineInProgress = true;
-    context->storeVkPipelineCacheData(maxValueSize);
+    context->storeVkPipelineCacheData(maxValueSize - 1);
     mInStoreVkPipelineInProgress = false;
 }
 

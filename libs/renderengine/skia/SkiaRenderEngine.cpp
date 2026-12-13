@@ -79,6 +79,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <numeric>
@@ -332,24 +333,47 @@ void SkiaRenderEngine::setEnableTracing(bool tracingEnabled) {
 namespace {
 // Lock-free cached live toggle for SPEC-0059 Kaca-RT static-backdrop blur cache (1 = on, 0 = off).
 inline bool isKacaRtBackdropCacheEnabled() {
-    thread_local uint32_t tlSerial = UINT32_MAX;
+    static constexpr const char* kPropKacaRt = "debug.yasvara.kaca_rt";
+    thread_local const prop_info* tlPropInfo = nullptr;
+    thread_local uint32_t tlPropSerial = UINT32_MAX;
+    thread_local uint32_t tlAreaSerial = UINT32_MAX;
     thread_local bool tlEnabled = true;
-    const uint32_t curSerial = __system_property_area_serial();
-    if (curSerial != tlSerial) {
-        tlEnabled = property_get_bool("debug.yasvara.kaca_rt", true);
-        tlSerial = curSerial;
+
+    if (tlPropInfo == nullptr) {
+        const uint32_t curArea = __system_property_area_serial();
+        if (curArea == tlAreaSerial) {
+            return tlEnabled;
+        }
+        tlAreaSerial = curArea;
+        tlPropInfo = __system_property_find(kPropKacaRt);
+        if (tlPropInfo == nullptr) {
+            return tlEnabled;
+        }
+    }
+    const uint32_t curSerial = __system_property_serial(tlPropInfo);
+    if (curSerial != tlPropSerial) {
+        tlEnabled = property_get_bool(kPropKacaRt, true);
+        tlPropSerial = curSerial;
     }
     return tlEnabled;
 }
 
+inline uint32_t canonicalFloatBits(float v) {
+    if (std::isnan(v)) {
+        return 0x7fc00000u;
+    }
+    const float c = (v == 0.0f) ? 0.0f : v;
+    uint32_t bits = 0;
+    memcpy(&bits, &c, sizeof(bits));
+    return bits;
+}
+
 inline uint32_t hashMat4Fast(const mat4& m) {
     uint32_t h = 2166136261u;
-    const float* p = &m[0][0];
-    for (int i = 0; i < 16; ++i) {
-        uint32_t bits = 0;
-        const float v = (p[i] == 0.0f) ? 0.0f : p[i];
-        memcpy(&bits, &v, sizeof(bits));
-        h = (h ^ bits) * 16777619u;
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            h = (h ^ canonicalFloatBits(m[col][row])) * 16777619u;
+        }
     }
     return h;
 }
@@ -358,24 +382,37 @@ inline uint32_t hashKacaConfigAndDisplay(const DisplaySettings& display) {
     const YasKacaConfig cfg = BlurFilter::getLiveKacaConfig();
     uint32_t h = 2166136261u;
     auto mix = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
+    auto mixFloat = [&](float v) { mix(canonicalFloatBits(v)); };
     mix(cfg.backdrop_archetype);
     mix(cfg.surface_archetype);
     mix(cfg.flags);
     mix(cfg.gpu_tier);
+    mix(static_cast<uint32_t>(display.physicalDisplay.left));
+    mix(static_cast<uint32_t>(display.physicalDisplay.top));
     mix(static_cast<uint32_t>(display.physicalDisplay.width()));
     mix(static_cast<uint32_t>(display.physicalDisplay.height()));
+    mix(static_cast<uint32_t>(display.clip.left));
+    mix(static_cast<uint32_t>(display.clip.top));
+    mix(static_cast<uint32_t>(display.clip.right));
+    mix(static_cast<uint32_t>(display.clip.bottom));
     mix(display.orientation);
     mix(hashMat4Fast(display.colorTransform));
+    mix(display.deviceHandlesColorTransform ? 1u : 0u);
+    mix(static_cast<uint32_t>(display.dimmingStage));
+    mix(static_cast<uint32_t>(display.tonemapStrategy));
+    mix(static_cast<uint32_t>(display.renderIntent));
+    mixFloat(display.targetHdrSdrRatio);
+    mixFloat(display.currentLuminanceNits);
+    mixFloat(display.maxLuminance);
     if (cfg.backdrop_archetype == YAS_KACA_CUSTOM || cfg.surface_archetype == YAS_KACA_CUSTOM) {
-        uint32_t b = 0;
-        memcpy(&b, &cfg.custom_radius_scale, 4); mix(b);
-        memcpy(&b, &cfg.custom_vibrancy, 4); mix(b);
-        memcpy(&b, &cfg.custom_dispersion, 4); mix(b);
-        memcpy(&b, &cfg.custom_rim_intensity, 4); mix(b);
-        memcpy(&b, &cfg.custom_luma_ceiling, 4); mix(b);
-        memcpy(&b, &cfg.custom_tint_alpha, 4); mix(b);
-        memcpy(&b, &cfg.custom_squircle_n, 4); mix(b);
-        memcpy(&b, &cfg.custom_bevel_scale, 4); mix(b);
+        mixFloat(cfg.custom_radius_scale);
+        mixFloat(cfg.custom_vibrancy);
+        mixFloat(cfg.custom_dispersion);
+        mixFloat(cfg.custom_rim_intensity);
+        mixFloat(cfg.custom_luma_ceiling);
+        mixFloat(cfg.custom_tint_alpha);
+        mixFloat(cfg.custom_squircle_n);
+        mixFloat(cfg.custom_bevel_scale);
     }
     return h;
 }
@@ -1147,9 +1184,8 @@ void SkiaRenderEngine::drawLayersInternal(
                                      blurLayer.geometry.roundedCornersRadii);
             SkRect preBlurRect = blurLayerTotalMatrix.mapRect(blurBounds.rect());
             const SkRect deviceClip = SkRect::Make(canvas->getDeviceClipBounds());
-            preBlurRect.intersect(deviceClip);
-
-            if (preBlurRect.width() > 0 && preBlurRect.height() > 0) {
+            if (preBlurRect.intersect(deviceClip) &&
+                preBlurRect.width() > 0 && preBlurRect.height() > 0) {
                 YasBackdropLayerDigest digests[kMaxBackdropDigestLayers];
                 for (size_t i = 0; i < primaryBlurLayerIdx; ++i) {
                     const auto& l = layers[i];
@@ -1166,16 +1202,14 @@ void SkiaRenderEngine::drawLayersInternal(
                                                 ? l.source.buffer.frameNumber
                                                 : fenceTag;
                     } else {
-                        uint32_t r = 0, g = 0, b = 0;
-                        float fr = static_cast<float>(l.source.solidColor.r);
-                        float fg = static_cast<float>(l.source.solidColor.g);
-                        float fb = static_cast<float>(l.source.solidColor.b);
-                        memcpy(&r, &fr, 4);
-                        memcpy(&g, &fg, 4);
-                        memcpy(&b, &fb, 4);
-                        d.content_tag = (static_cast<uint64_t>(r) << 32) ^
-                                        (static_cast<uint64_t>(g) << 16) ^
-                                        static_cast<uint64_t>(b);
+                        uint64_t tag = 14695981039346656037ULL;
+                        tag = (tag ^ canonicalFloatBits(static_cast<float>(l.source.solidColor.r))) *
+                              1099511628211ULL;
+                        tag = (tag ^ canonicalFloatBits(static_cast<float>(l.source.solidColor.g))) *
+                              1099511628211ULL;
+                        tag = (tag ^ canonicalFloatBits(static_cast<float>(l.source.solidColor.b))) *
+                              1099511628211ULL;
+                        d.content_tag = tag;
                     }
                     d.bounds_l = l.geometry.boundaries.left;
                     d.bounds_t = l.geometry.boundaries.top;
@@ -1183,28 +1217,144 @@ void SkiaRenderEngine::drawLayersInternal(
                     d.bounds_b = l.geometry.boundaries.bottom;
                     d.alpha = static_cast<float>(l.alpha);
                     d.dataspace = static_cast<uint32_t>(l.sourceDataspace);
-                    uint32_t flags = (l.colorTransform != mat4()) ? 1u : 0u;
-                    if (hasBuf &&
-                        (l.source.buffer.buffer->getUsage() & GRALLOC_USAGE_PROTECTED)) {
-                        flags |= 2u;
+                    const bool hasColorTransform = (l.colorTransform != mat4());
+                    uint32_t flags = hasColorTransform ? 1u : 0u;
+                    if (l.skipContentDraw) {
+                        flags |= 4u;
+                    }
+                    if (l.disableBlending) {
+                        flags |= 8u;
+                    }
+                    if (hasBuf) {
+                        if (l.source.buffer.isOpaque) {
+                            flags |= 16u;
+                        }
+                        if (l.source.buffer.usePremultipliedAlpha) {
+                            flags |= 32u;
+                        }
+                        if (l.source.buffer.useTextureFiltering) {
+                            flags |= 64u;
+                        }
+                        if (l.source.buffer.buffer->getUsage() & GRALLOC_USAGE_PROTECTED) {
+                            flags |= 2u;
+                        }
                     }
                     if (l.stretchEffect.hasEffect() || l.edgeExtensionEffect.hasEffect() ||
-                        l.postProcessEffect != nullptr || l.backgroundBlurRadius > 0 ||
-                        !l.blurRegions.empty()) {
+                        l.postProcessEffect != nullptr || l.luts != nullptr ||
+                        l.renderCommandBuffer != nullptr ||
+                        layerSamplesBehind(l, ctModifiesAlpha)) {
                         // Force regenerate if a lower layer has dynamic shaders or nested blur.
                         flags |= 2u;
                     }
                     d.flags = flags;
-                    d.transform_hash = hashMat4Fast(l.geometry.positionTransform) ^
-                                       (hasBuf ? hashMat4Fast(l.source.buffer.textureTransform)
-                                               : 0u);
+                    uint32_t tHash = hashMat4Fast(l.geometry.positionTransform);
+                    if (hasBuf) {
+                        tHash = (tHash ^ hashMat4Fast(l.source.buffer.textureTransform)) *
+                                16777619u;
+                    }
+                    if (hasBuf && l.source.buffer.maxLuminanceNits > 0.0f) {
+                        tHash = (tHash ^ canonicalFloatBits(l.source.buffer.maxLuminanceNits)) *
+                                16777619u;
+                    }
+                    if (hasColorTransform) {
+                        tHash ^= hashMat4Fast(l.colorTransform) * 2654435761u;
+                    }
+                    const bool hasOutset = l.shadow.length > 0.0f ||
+                                           !l.boxShadowSettings.boxShadows.empty() ||
+                                           l.borderSettings.strokeWidth > 0.0f;
+                    if (hasOutset) {
+                        auto mixF = [&](float v) {
+                            tHash = (tHash ^ canonicalFloatBits(v)) * 16777619u;
+                        };
+                        auto mixU = [&](uint32_t v) {
+                            tHash = (tHash ^ v) * 16777619u;
+                        };
+                        mixF(l.geometry.otherCrop.left);
+                        mixF(l.geometry.otherCrop.top);
+                        mixF(l.geometry.otherCrop.right);
+                        mixF(l.geometry.otherCrop.bottom);
+                        if (!l.geometry.otherRoundedCornersRadii.isEmpty()) {
+                            mixF(l.geometry.otherRoundedCornersRadii.topLeft.x);
+                            mixF(l.geometry.otherRoundedCornersRadii.topLeft.y);
+                            mixF(l.geometry.otherRoundedCornersRadii.topRight.x);
+                            mixF(l.geometry.otherRoundedCornersRadii.topRight.y);
+                            mixF(l.geometry.otherRoundedCornersRadii.bottomRight.x);
+                            mixF(l.geometry.otherRoundedCornersRadii.bottomRight.y);
+                            mixF(l.geometry.otherRoundedCornersRadii.bottomLeft.x);
+                            mixF(l.geometry.otherRoundedCornersRadii.bottomLeft.y);
+                        }
+                        if (l.shadow.length > 0.0f) {
+                            mixF(l.shadow.length);
+                            mixU(l.shadow.casterIsTranslucent ? 1u : 0u);
+                            mixF(l.shadow.lightPos.x);
+                            mixF(l.shadow.lightPos.y);
+                            mixF(l.shadow.lightPos.z);
+                            mixF(l.shadow.lightRadius);
+                            mixF(l.shadow.ambientColor.r);
+                            mixF(l.shadow.ambientColor.g);
+                            mixF(l.shadow.ambientColor.b);
+                            mixF(l.shadow.ambientColor.a);
+                            mixF(l.shadow.spotColor.r);
+                            mixF(l.shadow.spotColor.g);
+                            mixF(l.shadow.spotColor.b);
+                            mixF(l.shadow.spotColor.a);
+                            mixF(l.shadow.boundaries.left);
+                            mixF(l.shadow.boundaries.top);
+                            mixF(l.shadow.boundaries.right);
+                            mixF(l.shadow.boundaries.bottom);
+                        }
+                        if (!l.boxShadowSettings.boxShadows.empty() ||
+                            l.borderSettings.strokeWidth > 0.0f) {
+                            mixF(l.geometry.originalBounds.left);
+                            mixF(l.geometry.originalBounds.top);
+                            mixF(l.geometry.originalBounds.right);
+                            mixF(l.geometry.originalBounds.bottom);
+                        }
+                        for (const auto& bs : l.boxShadowSettings.boxShadows) {
+                            mixF(bs.blurRadius);
+                            mixF(bs.spreadRadius);
+                            mixF(bs.offsetX);
+                            mixF(bs.offsetY);
+                            mixU(static_cast<uint32_t>(bs.color));
+                        }
+                        if (l.borderSettings.strokeWidth > 0.0f) {
+                            mixF(l.borderSettings.strokeWidth);
+                            mixU(static_cast<uint32_t>(l.borderSettings.color));
+                        }
+                    }
+                    if (l.whitePointNits > 0.0f) {
+                        tHash ^= canonicalFloatBits(l.whitePointNits) * 2246822519u;
+                    }
+                    if (!l.geometry.roundedCornersRadii.isEmpty()) {
+                        const float rcVals[12] = {
+                                l.geometry.roundedCornersCrop.left,
+                                l.geometry.roundedCornersCrop.top,
+                                l.geometry.roundedCornersCrop.right,
+                                l.geometry.roundedCornersCrop.bottom,
+                                l.geometry.roundedCornersRadii.topLeft.x,
+                                l.geometry.roundedCornersRadii.topLeft.y,
+                                l.geometry.roundedCornersRadii.topRight.x,
+                                l.geometry.roundedCornersRadii.topRight.y,
+                                l.geometry.roundedCornersRadii.bottomRight.x,
+                                l.geometry.roundedCornersRadii.bottomRight.y,
+                                l.geometry.roundedCornersRadii.bottomLeft.x,
+                                l.geometry.roundedCornersRadii.bottomLeft.y,
+                        };
+                        for (float rv : rcVals) {
+                            tHash = (tHash ^ canonicalFloatBits(rv)) * 16777619u;
+                        }
+                    }
+                    d.transform_hash = tHash;
                 }
 
                 SkIRect roundedPreBlur;
                 preBlurRect.roundIn(&roundedPreBlur);
                 YasBackdropQuery query{};
                 query.blur_radius = static_cast<uint32_t>(blurLayer.backgroundBlurRadius);
-                query.kaca_cfg_hash = hashKacaConfigAndDisplay(display);
+                uint32_t cfgHash = hashKacaConfigAndDisplay(display);
+                cfgHash = (cfgHash ^ canonicalFloatBits(displayDimmingRatio)) * 16777619u;
+                cfgHash = (cfgHash ^ canonicalFloatBits(maxLayerWhitePoint)) * 16777619u;
+                query.kaca_cfg_hash = cfgHash;
                 query.blur_rect_l = roundedPreBlur.fLeft;
                 query.blur_rect_t = roundedPreBlur.fTop;
                 query.blur_rect_r = roundedPreBlur.fRight;
@@ -1258,14 +1408,22 @@ void SkiaRenderEngine::drawLayersInternal(
                                                  blurLayer.postProcessTarget ==
                                                          LayerSettings::SampleTarget::Behind;
                     if (blurCompositionLayer == nullptr && !needsBehindPost &&
+                        blurLayer.alpha >= 1.0f && blurLayer.blurRegions.empty() &&
                         blurClip.isEmpty() && blurBounds.isRect() &&
+                        blurLayerTotalMatrix.rectStaysRect() &&
                         preBlurRect.contains(deviceClip) && primaryBlurLayerIdx > 0) {
                         startLayerIdx = primaryBlurLayerIdx;
                         mBackdropSkipDrawFrames++;
                     }
                 }
             }
+        } else if (mCachedBackdropBlurImage != nullptr) {
+            mCachedBackdropBlurImage.reset();
+            yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
         }
+    } else if (mCachedBackdropBlurImage != nullptr) {
+        mCachedBackdropBlurImage.reset();
+        yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
     }
 
     if (kPrintLayerSettings) {
@@ -1363,7 +1521,13 @@ void SkiaRenderEngine::drawLayersInternal(
             if (blurRect.width() > 0 && blurRect.height() > 0) {
                 // if multiple layers have blur, then we need to take a snapshot now because
                 // only the lowest layer will have blurImage populated earlier
-                if (!blurInput) {
+                const bool canReusePrimaryWithoutBackdrop =
+                        layerIdx == primaryBlurLayerIdx && primaryBlurCacheHit &&
+                        mCachedBackdropBlurImage != nullptr && layer.blurRegions.empty() &&
+                        !(layer.postProcessEffect &&
+                          layer.postProcessTarget == LayerSettings::SampleTarget::Behind);
+                if (!blurInput &&
+                    !(canReusePrimaryWithoutBackdrop && blurCompositionLayer == nullptr)) {
                     uint32_t minRegionRadius = UINT32_MAX;
                     bool hasRoundedRegions = false;
                     for (auto region : layer.blurRegions) {

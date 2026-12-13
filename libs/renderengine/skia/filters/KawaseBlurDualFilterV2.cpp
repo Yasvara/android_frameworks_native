@@ -40,6 +40,7 @@
 #include <common/trace.h>
 #include <include/gpu/GpuTypes.h>
 #include <include/gpu/ganesh/GrDirectContext.h>
+#include <include/gpu/ganesh/GrTypes.h>
 #include <include/gpu/ganesh/SkSurfaceGanesh.h>
 #include <log/log.h>
 
@@ -359,7 +360,15 @@ void KawaseBlurDualFilterV2::ensureKacaPreallocatedLocked(SkiaGpuContext* contex
     const uint64_t usageFlags = isProtected ? kProtectedUsageFlags : kUnprotectedUsageFlags;
     const int32_t side = std::max(size.width, size.height);
     displaySizeRef = ui::Size(side, side);
-    if (!isProtected) {
+    const bool hadExisting =
+            (texturesRef[0] != nullptr || mKacaUnprotectedAuxTexture != nullptr);
+    if (!isProtected && hadExisting) {
+        if (context->getBackend_onlyUseForCriticalWorkarounds() ==
+            RenderEngine::SkiaBackend::Ganesh) {
+            if (auto gr = context->grDirectContext()) {
+                gr->flushAndSubmit(GrSyncCpu::kYes);
+            }
+        }
         if (mVkBlur) {
             mVkBlur->invalidateSlotCache();
         }
@@ -428,7 +437,8 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateKacaTemporaryImage(
     }
 
     // Stage 2 re-vk fast path: Rust-planned direct Vulkan 1.3 fullscreen-triangle Dual-Kawase
-    if (usesPreallocated && !isProtected && mVkBlur && VkKawaseBlur::isEnabled()) {
+    if (usesPreallocated && !isProtected && mVkBlur && VkKawaseBlur::isEnabled() &&
+        context->getBackend_onlyUseForCriticalWorkarounds() == RenderEngine::SkiaBackend::Ganesh) {
         YasVkBlurKacaQuery vkq = {};
         vkq.src_w = srcW;
         vkq.src_h = srcH;
@@ -654,7 +664,8 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(SkiaGpuContext* co
     }
 
     // Stage 2 re-vk fast path: Rust-planned direct Vulkan 1.3 fullscreen-triangle Dual-Kawase
-    if (usesPreallocatedTextures && !isProtected && mVkBlur && VkKawaseBlur::isEnabled()) {
+    if (usesPreallocatedTextures && !isProtected && mVkBlur && VkKawaseBlur::isEnabled() &&
+        context->getBackend_onlyUseForCriticalWorkarounds() == RenderEngine::SkiaBackend::Ganesh) {
         YasVkBlurStockQuery vkq = {};
         vkq.blur_radius = blurRadius;
         vkq.target_w = targetBlurRect.width();
@@ -768,7 +779,14 @@ void KawaseBlurDualFilterV2::preallocateBuffers(SkiaGpuContext* context, ui::Siz
     // TODO(b/486256401): use transform to handle screen rotation better.
     const int32_t side = std::max(size.width, size.height);
     displaySizeRef = ui::Size(side, side);
-    if (!isProtected) {
+    const bool hadExisting = (texturesRef[0] != nullptr || mUnprotectedAuxTexture != nullptr);
+    if (!isProtected && hadExisting) {
+        if (context->getBackend_onlyUseForCriticalWorkarounds() ==
+            RenderEngine::SkiaBackend::Ganesh) {
+            if (auto gr = context->grDirectContext()) {
+                gr->flushAndSubmit(GrSyncCpu::kYes);
+            }
+        }
         if (mVkBlur) {
             mVkBlur->invalidateSlotCache();
         }

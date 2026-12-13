@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 #include "../compat/SkiaGpuContext.h"
 #include "yasvara_compositor_ffi.h"
@@ -49,8 +50,8 @@ public:
                            const sk_sp<SkSurface>* surfaces, uint32_t surfaceCount,
                            const YasVkBlurPlan& plan);
 
-    // Drains GPU work and releases cached VkImageView/VkFramebuffer wrappers before
-    // preallocated AHardwareBuffer surfaces are destroyed/reallocated.
+    // Retires cached VkImageView/VkFramebuffer wrappers for deferred GPU-safe destruction
+    // when preallocated AHardwareBuffer surfaces are destroyed/reallocated.
     void invalidateSlotCache();
 
     // Releases all Vulkan objects safely before VkDevice teardown.
@@ -59,7 +60,13 @@ public:
 private:
     static constexpr uint32_t kInputSetRingSize = 16;
     static constexpr uint32_t kMaxCachedSlots = 12;
+    static constexpr uint32_t kSlotDescSetRingSize = 32;
     static constexpr uint32_t kNumShaders = 4;
+
+    struct RetiredSlot {
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+    };
 
     struct PushConstants {
         float uv_scale_x;
@@ -151,8 +158,11 @@ private:
 
     VkDescriptorSet mInputDescSets[kInputSetRingSize] = {};
     uint32_t mInputSetCursor = 0;
+    VkDescriptorSet mSlotDescSets[kSlotDescSetRingSize] = {};
+    uint32_t mSlotDescSetCursor = 0;
     CachedSlot mSlotCache[kMaxCachedSlots] = {};
     uint32_t mSlotEvictCursor = 0;
+    std::vector<RetiredSlot> mPendingRetire;
 };
 
 } // namespace skia

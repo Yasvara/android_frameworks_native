@@ -277,15 +277,34 @@ const SkString kEffectSource_KacaSurface_LiquidGlassEffect(R"(
     }
 )");
 
-// ── Lock-Free Live Kaca Config Cache (1 relaxed atomic load when sysprops unchanged) ─────────
+// ── Lock-Free Live Kaca Config Cache (per-property prop_info serial checks) ────────────────
 namespace {
-std::atomic<uint32_t> gLastPropSerial{0};
-std::mutex gKacaCfgMutex;
-YasKacaConfig gCachedKacaConfig = []() {
-    YasKacaConfig c{};
-    yasvara_kaca_default_config(&c);
-    return c;
-}();
+struct KacaPropSlot {
+    const char* name;
+    const prop_info* pi = nullptr;
+    uint32_t propSerial = UINT32_MAX;
+    uint32_t areaSerial = UINT32_MAX;
+
+    bool checkChanged() {
+        if (pi == nullptr) {
+            const uint32_t curArea = __system_property_area_serial();
+            if (curArea == areaSerial) {
+                return false;
+            }
+            areaSerial = curArea;
+            pi = __system_property_find(name);
+            if (pi == nullptr) {
+                return false;
+            }
+        }
+        const uint32_t curSerial = __system_property_serial(pi);
+        if (curSerial == propSerial) {
+            return false;
+        }
+        propSerial = curSerial;
+        return true;
+    }
+};
 
 uint32_t detectGpuTierOnce() {
     static const uint32_t kTier = []() -> uint32_t {
@@ -302,48 +321,51 @@ uint32_t detectGpuTierOnce() {
 } // namespace
 
 YasKacaConfig BlurFilter::getLiveKacaConfig() {
-    thread_local uint32_t tlPropSerial = UINT32_MAX;
+    thread_local bool tlInitialized = false;
+    thread_local KacaPropSlot tlBackdropProp{"persist.yasvara.kaca.backdrop"};
+    thread_local KacaPropSlot tlSurfaceProp{"persist.yasvara.kaca.surface"};
+    thread_local KacaPropSlot tlFlagsProp{"persist.yasvara.kaca.flags"};
+    thread_local KacaPropSlot tlCustomProp{"persist.yasvara.kaca.custom"};
     thread_local YasKacaConfig tlCachedConfig = []() {
         YasKacaConfig c{};
         yasvara_kaca_default_config(&c);
         return c;
     }();
 
-    const uint32_t curSerial = __system_property_area_serial();
-    if (curSerial == tlPropSerial) {
+    bool dirty = !tlInitialized;
+    dirty |= tlBackdropProp.checkChanged();
+    dirty |= tlSurfaceProp.checkChanged();
+    dirty |= tlFlagsProp.checkChanged();
+    dirty |= tlCustomProp.checkChanged();
+    if (!dirty) {
         return tlCachedConfig;
     }
 
-    std::lock_guard<std::mutex> lock(gKacaCfgMutex);
-    if (curSerial != gLastPropSerial.load(std::memory_order_relaxed)) {
-        YasKacaConfig cfg{};
-        yasvara_kaca_default_config(&cfg);
-        cfg.gpu_tier = detectGpuTierOnce();
-        cfg.backdrop_archetype = static_cast<uint32_t>(
-                std::clamp(property_get_int32("persist.yasvara.kaca.backdrop",
-                                              static_cast<int32_t>(YAS_KACA_STOCK_AOSP)),
-                           0, static_cast<int32_t>(YAS_KACA_CUSTOM)));
-        cfg.surface_archetype = static_cast<uint32_t>(
-                std::clamp(property_get_int32("persist.yasvara.kaca.surface",
-                                              static_cast<int32_t>(YAS_KACA_STOCK_AOSP)),
-                           0, static_cast<int32_t>(YAS_KACA_CUSTOM)));
-        cfg.flags = static_cast<uint32_t>(
-                std::max(0, property_get_int32("persist.yasvara.kaca.flags", 1)));
+    YasKacaConfig cfg{};
+    yasvara_kaca_default_config(&cfg);
+    cfg.gpu_tier = detectGpuTierOnce();
+    cfg.backdrop_archetype = static_cast<uint32_t>(
+            std::clamp(property_get_int32("persist.yasvara.kaca.backdrop",
+                                          static_cast<int32_t>(YAS_KACA_STOCK_AOSP)),
+                       0, static_cast<int32_t>(YAS_KACA_CUSTOM)));
+    cfg.surface_archetype = static_cast<uint32_t>(
+            std::clamp(property_get_int32("persist.yasvara.kaca.surface",
+                                          static_cast<int32_t>(YAS_KACA_STOCK_AOSP)),
+                       0, static_cast<int32_t>(YAS_KACA_CUSTOM)));
+    cfg.flags = static_cast<uint32_t>(
+            std::max(0, property_get_int32("persist.yasvara.kaca.flags", 1)));
 
-        if (cfg.backdrop_archetype == YAS_KACA_CUSTOM ||
-            cfg.surface_archetype == YAS_KACA_CUSTOM) {
-            char customBuf[PROPERTY_VALUE_MAX] = {};
-            const int len = property_get("persist.yasvara.kaca.custom", customBuf, "");
-            if (len > 0) {
-                yasvara_kaca_parse_custom(reinterpret_cast<const uint8_t*>(customBuf),
-                                          static_cast<size_t>(len), &cfg);
-            }
+    if (cfg.backdrop_archetype == YAS_KACA_CUSTOM ||
+        cfg.surface_archetype == YAS_KACA_CUSTOM) {
+        char customBuf[PROPERTY_VALUE_MAX] = {};
+        const int len = property_get("persist.yasvara.kaca.custom", customBuf, "");
+        if (len > 0) {
+            yasvara_kaca_parse_custom(reinterpret_cast<const uint8_t*>(customBuf),
+                                      static_cast<size_t>(len), &cfg);
         }
-        gCachedKacaConfig = cfg;
-        gLastPropSerial.store(curSerial, std::memory_order_release);
     }
-    tlCachedConfig = gCachedKacaConfig;
-    tlPropSerial = curSerial;
+    tlCachedConfig = cfg;
+    tlInitialized = true;
     return tlCachedConfig;
 }
 

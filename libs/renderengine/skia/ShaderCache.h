@@ -25,6 +25,7 @@
 #include <renderengine/RenderEngine.h>
 #include <utils/Mutex.h>
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -210,6 +211,7 @@ private:
      * Vulkan pipeline data.
      */
     bool mInStoreVkPipelineInProgress = false;
+    std::chrono::steady_clock::time_point mLastPipelineCacheStoreTime{};
 
     static constexpr size_t kInvalidCacheSize = std::numeric_limits<size_t>::max();
 
