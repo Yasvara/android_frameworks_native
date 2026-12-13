@@ -118,6 +118,23 @@ void offloadOutputs(Outputs& outputs) {
         return;
     }
 
+    // Avoid concurrent present when any enabled output (including non-HWC virtual displays)
+    // shares a valid layerStack and LayerFE with an offloaded output.
+    for (const auto* offloaded : outputsToOffload) {
+        const auto stack = offloaded->getState().layerFilter.layerStack;
+        if (stack == ui::UNASSIGNED_LAYER_STACK) {
+            continue;
+        }
+        for (const auto& output : outputs) {
+            if (output.get() == offloaded || !output->getState().isEnabled) {
+                continue;
+            }
+            if (stack == output->getState().layerFilter.layerStack) {
+                return;
+            }
+        }
+    }
+
     // Leave the last eligible display on the main thread, which will
     // allow it to run concurrently without an extra thread hop.
     outputsToOffload.pop_back();
@@ -207,29 +224,28 @@ void CompositionEngine::postComposition(CompositionRefreshArgs& args) {
 
     const bool force_slower_follower_gpu_composition =
             FlagManager::getInstance().force_slower_follower_gpu_composition_combined();
-    for (auto& layerFE : args.layers) {
+    auto resolveReleaseFence = [force_slower_follower_gpu_composition](auto& layerFE) {
         if (layerFE->getReleaseFencePromiseStatus() ==
             LayerFE::ReleaseFencePromiseStatus::INITIALIZED) {
-            if (force_slower_follower_gpu_composition) {
-                layerFE->setReleaseFence(layerFE->getAndClearLastClientTargetAcquireFence());
-            } else {
-                layerFE->setReleaseFence(Fence::NO_FENCE);
-            }
+            auto lastClientFence = force_slower_follower_gpu_composition
+                                           ? layerFE->getAndClearLastClientTargetAcquireFence()
+                                           : layerFE->peekLastClientTargetAcquireFence();
+            layerFE->setReleaseFence(lastClientFence ? lastClientFence : Fence::NO_FENCE);
         }
+        if (!force_slower_follower_gpu_composition) {
+            layerFE->commitPendingClientTargetAcquireFence();
+        }
+    };
+
+    for (auto& layerFE : args.layers) {
+        resolveReleaseFence(layerFE);
     }
 
     // List of layersWithQueuedFrames does not necessarily overlap with
     // list of layers, so those layersWithQueuedFrames also need any
     // unfulfilled promises to be resolved for completeness.
     for (auto& layerFE : args.layersWithQueuedFrames) {
-        if (layerFE->getReleaseFencePromiseStatus() ==
-            LayerFE::ReleaseFencePromiseStatus::INITIALIZED) {
-            if (force_slower_follower_gpu_composition) {
-                layerFE->setReleaseFence(layerFE->getAndClearLastClientTargetAcquireFence());
-            } else {
-                layerFE->setReleaseFence(Fence::NO_FENCE);
-            }
-        }
+        resolveReleaseFence(layerFE);
     }
 }
 

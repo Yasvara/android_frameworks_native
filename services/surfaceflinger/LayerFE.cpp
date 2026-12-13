@@ -500,13 +500,50 @@ const LayerFE::HwcLayerDebugState& LayerFE::getLastHwcState() const {
 
 void LayerFE::setLastClientTargetAcquireFence(const FenceResult& lastCompositionAcquireFence) {
     mLastClientCompositionAcquireFence = lastCompositionAcquireFence;
+    mPendingClientCompositionAcquireFence = nullptr;
+    mLastClientFenceConsumed = false;
 }
 
 sp<Fence> LayerFE::getAndClearLastClientTargetAcquireFence() {
     sp<Fence> lastCompositionAcquireFence =
             mLastClientCompositionAcquireFence.value_or(Fence::NO_FENCE);
     mLastClientCompositionAcquireFence = Fence::NO_FENCE;
+    mLastClientFenceConsumed = false;
     return lastCompositionAcquireFence;
+}
+
+sp<Fence> LayerFE::peekLastClientTargetAcquireFence() {
+    if (mLastClientCompositionAcquireFence.has_value()) {
+        const sp<Fence>& fence = mLastClientCompositionAcquireFence.value();
+        if (fence && fence->isValid()) {
+            mLastClientFenceConsumed = true;
+            return fence;
+        }
+    }
+    return nullptr;
+}
+
+void LayerFE::addPendingClientTargetAcquireFence(const FenceResult& fenceResult) {
+    sp<Fence> fence = fenceResult.value_or(Fence::NO_FENCE);
+    if (!fence || !fence->isValid()) {
+        return;
+    }
+    mPendingClientCompositionAcquireFence =
+            (mPendingClientCompositionAcquireFence &&
+             mPendingClientCompositionAcquireFence->isValid())
+                    ? Fence::merge("ClientTarget", mPendingClientCompositionAcquireFence, fence)
+                    : fence;
+}
+
+void LayerFE::commitPendingClientTargetAcquireFence() {
+    const bool hasPending = mPendingClientCompositionAcquireFence != nullptr;
+    if (mLastClientFenceConsumed || hasPending) {
+        mLastClientCompositionAcquireFence = hasPending
+                ? FenceResult(std::move(mPendingClientCompositionAcquireFence))
+                : FenceResult(Fence::NO_FENCE);
+        mPendingClientCompositionAcquireFence = nullptr;
+        mLastClientFenceConsumed = false;
+    }
 }
 
 // QTI_BEGIN: 2024-07-26: Display: sf: use layer id instead of unique sequence

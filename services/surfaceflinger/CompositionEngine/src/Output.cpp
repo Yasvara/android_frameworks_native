@@ -1836,7 +1836,8 @@ void Output::presentFrameAndReleaseLayers(bool flushEvenWhenDisabled) {
         sp<Fence> releaseFence = Fence::NO_FENCE;
 
         if (auto hwcLayer = layer->getHwcLayer()) {
-            if (auto f = frame.layerFences.find(hwcLayer); f != frame.layerFences.end()) {
+            if (auto f = frame.layerFences.find(hwcLayer);
+                f != frame.layerFences.end() && f->second) {
                 releaseFence = f->second;
             }
         }
@@ -1844,24 +1845,45 @@ void Output::presentFrameAndReleaseLayers(bool flushEvenWhenDisabled) {
         // If the layer was client composited in the previous frame, we
         // need to merge with the previous client target acquire fence.
         if (force_slower_follower_gpu_composition) {
-            releaseFence =
-                    Fence::merge("LayerRelease", releaseFence,
-                                 layer->getLayerFE().getAndClearLastClientTargetAcquireFence());
+            if (auto lastClientFence =
+                        layer->getLayerFE().getAndClearLastClientTargetAcquireFence();
+                lastClientFence && lastClientFence->isValid()) {
+                releaseFence = (releaseFence && releaseFence->isValid())
+                                       ? Fence::merge("LayerRelease", releaseFence, lastClientFence)
+                                       : lastClientFence;
+            }
 
             // If there's no present fence nor last composition acquire fence, then return the
             // current acquire fence rather than a NO_FENCE which would release immediately.
-            if (releaseFence == Fence::NO_FENCE) {
+            if ((!releaseFence || !releaseFence->isValid()) && frame.clientTargetAcquireFence &&
+                frame.clientTargetAcquireFence->isValid()) {
                 releaseFence = frame.clientTargetAcquireFence;
             }
 
-            layer->getLayerFE().setLastClientTargetAcquireFence(frame.clientTargetAcquireFence);
+            layer->getLayerFE().setLastClientTargetAcquireFence(
+                    frame.clientTargetAcquireFence ? frame.clientTargetAcquireFence
+                                                   : Fence::NO_FENCE);
         } else {
-            // Since we do not track that, always merge with the current
-            // client target acquire fence when it is available, even though
-            // this is suboptimal.
-            if (outputState.usesClientComposition) {
-                releaseFence =
-                        Fence::merge("LayerRelease", releaseFence, frame.clientTargetAcquireFence);
+            // Only merge the client target acquire fence for layers that actually
+            // used client composition so DEVICE-composited layers are not stalled
+            // waiting on RenderEngine GPU work.
+            // Merge the previous frame's client target acquire fence only if this
+            // layer was client-composited in frame N-1, avoiding both premature
+            // release on CLIENT -> DEVICE transitions and GPU stalls on DEVICE layers.
+            if (auto lastClientFence = layer->getLayerFE().peekLastClientTargetAcquireFence();
+                lastClientFence && lastClientFence->isValid()) {
+                releaseFence = (releaseFence && releaseFence->isValid())
+                                       ? Fence::merge("LayerRelease", releaseFence, lastClientFence)
+                                       : lastClientFence;
+            }
+            if (outputState.usesClientComposition && layer->requiresClientComposition()) {
+                if (frame.clientTargetAcquireFence && frame.clientTargetAcquireFence->isValid()) {
+                    if (!releaseFence || !releaseFence->isValid()) {
+                        releaseFence = frame.clientTargetAcquireFence;
+                    }
+                    layer->getLayerFE().addPendingClientTargetAcquireFence(
+                            frame.clientTargetAcquireFence);
+                }
             }
         }
         layer->getLayerFE().setReleaseFence(releaseFence);
@@ -1873,7 +1895,17 @@ void Output::presentFrameAndReleaseLayers(bool flushEvenWhenDisabled) {
     // supply them with the present fence.
     for (auto& weakLayer : mReleasedLayers) {
         if (const auto layer = weakLayer.promote()) {
-            layer->setReleaseFence(frame.presentFence);
+            sp<Fence> releaseFence = frame.presentFence ? frame.presentFence : Fence::NO_FENCE;
+            if (!force_slower_follower_gpu_composition) {
+                if (auto lastClientFence = layer->peekLastClientTargetAcquireFence();
+                    lastClientFence && lastClientFence->isValid()) {
+                    releaseFence =
+                            releaseFence->isValid()
+                                    ? Fence::merge("LayerRelease", releaseFence, lastClientFence)
+                                    : lastClientFence;
+                }
+            }
+            layer->setReleaseFence(releaseFence);
         }
     }
 

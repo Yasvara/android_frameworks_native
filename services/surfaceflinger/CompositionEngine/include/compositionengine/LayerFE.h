@@ -179,6 +179,12 @@ public:
 
     virtual sp<Fence> getAndClearLastClientTargetAcquireFence() = 0;
 
+    virtual sp<Fence> peekLastClientTargetAcquireFence() { return Fence::NO_FENCE; }
+
+    virtual void addPendingClientTargetAcquireFence(const FenceResult&) {}
+
+    virtual void commitPendingClientTargetAcquireFence() {}
+
     // Checks if the buffer's release fence has been set
     virtual LayerFE::ReleaseFencePromiseStatus getReleaseFencePromiseStatus() = 0;
 

@@ -69,6 +69,9 @@ public:
     void setReleasedBuffer(sp<GraphicBuffer> buffer) override;
     void setLastClientTargetAcquireFence(const FenceResult&) override;
     sp<Fence> getAndClearLastClientTargetAcquireFence() override;
+    sp<Fence> peekLastClientTargetAcquireFence() override;
+    void addPendingClientTargetAcquireFence(const FenceResult&) override;
+    void commitPendingClientTargetAcquireFence() override;
     void onPictureProfileCommitted() override;
 
     // Used for debugging purposes, e.g. perfetto tracing, dumpsys.
@@ -118,6 +121,8 @@ private:
     HwcLayerDebugState mLastHwcState;
     wp<GraphicBuffer> mReleasedBuffer;
     FenceResult mLastClientCompositionAcquireFence = Fence::NO_FENCE;
+    sp<Fence> mPendingClientCompositionAcquireFence;
+    bool mLastClientFenceConsumed = false;
 };
 
 } // namespace android
