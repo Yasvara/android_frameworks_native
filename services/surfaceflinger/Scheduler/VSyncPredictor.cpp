@@ -154,15 +154,16 @@ bool VSyncPredictor::addVsyncTimestamp(nsecs_t timestamp) {
         // twice (HW vsync and the present fence). Leave the ring unchanged and report
         // success so VSyncReactor does not re-enable HW vsync. Fewer than the minimum
         // samples still takes the learning reset below.
+        const auto minSamplesForPrediction = getMinSamplesRequiredForPrediction();
         if (validationResult == ValidationResult::kDuplicate &&
-            mTimestamps.size() >= kMinimumSamplesForPrediction) {
+            mTimestamps.size() >= minSamplesForPrediction) {
             return true;
         }
         // VSR could elect to ignore the incongruent timestamp or resetModel(). If ts is ignored,
         // don't insert this ts into mTimestamps ringbuffer. If we are still
         // in the learning phase we should just clear all timestamps and start
         // over.
-        if (mTimestamps.size() < kMinimumSamplesForPrediction) {
+        if (mTimestamps.size() < minSamplesForPrediction) {
             // Add the timestamp to mTimestamps before clearing it so we could
             // update mKnownTimestamp based on the new timestamp.
             mTimestamps.push_back(timestamp);
