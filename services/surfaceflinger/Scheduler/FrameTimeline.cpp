@@ -1315,7 +1315,7 @@ void SurfaceFrame::emitPantauTap(nsecs_t signalTime, int32_t sfStartUs, int32_t 
         rec.sf_end_us = sfEndUs;
         rec.sf_gpu_us = sfGpuUs;
         rec.jank_legacy = static_cast<uint16_t>(mJankType.legacy() & 0xffff);
-        rec.jank_exp = static_cast<uint16_t>(mJankType.experimental() & 0xffff);
+        rec.jank_exp = static_cast<uint16_t>(mJankType.value() & 0xffff);
         rec.display_jank = static_cast<uint16_t>(displayJankLegacy & 0xffff);
         rec.refresh_hz = static_cast<uint16_t>(std::lround(refreshRate.getValue()));
         rec.render_hz = static_cast<uint16_t>(std::lround(renderRate.getValue()));
