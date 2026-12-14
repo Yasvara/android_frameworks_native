@@ -20,6 +20,13 @@
 
 namespace android {
 
+// Retain out-of-line ABI symbols for inline constexpr Rect constants in libui.so
+// for prebuilt binaries compiled against earlier libui headers.
+static const Rect* const volatile kKeepEmptyRectSymbol __attribute__((used)) =
+        &Rect::EMPTY_RECT;
+static const Rect* const volatile kKeepInvalidRectSymbol __attribute__((used)) =
+        &Rect::INVALID_RECT;
+
 static inline int32_t min(int32_t a, int32_t b) {
     return (a < b) ? a : b;
 }

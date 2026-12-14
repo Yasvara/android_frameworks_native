@@ -153,6 +153,10 @@ void Surface::ProducerDeathListenerProxy::binderDied(const wp<IBinder>&) {
 }
 
 Surface::Surface(const sp<IGraphicBufferProducer>& bufferProducer, bool controlledByApp,
+                 const sp<IBinder>& surfaceControlHandle)
+      : Surface(bufferProducer, controlledByApp, surfaceControlHandle, std::nullopt) {}
+
+Surface::Surface(const sp<IGraphicBufferProducer>& bufferProducer, bool controlledByApp,
                  const sp<IBinder>& surfaceControlHandle,
                  std::optional<IGraphicBufferProducer::SurfaceConfig> surfaceConfig)
       : mGraphicBufferProducer(bufferProducer),

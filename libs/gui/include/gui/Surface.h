@@ -198,10 +198,13 @@ public:
      * for surfaces created by the BlastBufferQueue whose IGBP is created on the
      * client and cannot be verified in SF.
      */
-    explicit Surface(
-            const sp<IGraphicBufferProducer>& bufferProducer, bool controlledByApp = false,
-            const sp<IBinder>& surfaceControlHandle = nullptr,
-            std::optional<IGraphicBufferProducer::SurfaceConfig> surfaceConfig = std::nullopt);
+    explicit Surface(const sp<IGraphicBufferProducer>& bufferProducer,
+                     bool controlledByApp = false,
+                     const sp<IBinder>& surfaceControlHandle = nullptr);
+
+    explicit Surface(const sp<IGraphicBufferProducer>& bufferProducer, bool controlledByApp,
+                     const sp<IBinder>& surfaceControlHandle,
+                     std::optional<IGraphicBufferProducer::SurfaceConfig> surfaceConfig);
 
     static sp<Surface> create(const sp<IGraphicBufferProducer>& bufferProducer,
                               bool controlledByApp = false,

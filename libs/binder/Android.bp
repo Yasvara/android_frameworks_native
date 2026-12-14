@@ -336,6 +336,12 @@ cc_defaults {
                 "UtilsHost.cpp",
             ],
         },
+        linux_glibc: {
+            include_dirs: [
+                "bionic/libc/kernel/android/uapi/",
+                "bionic/libc/kernel/uapi/",
+            ],
+        },
         android: {
             lto: {
                 thin: true,
