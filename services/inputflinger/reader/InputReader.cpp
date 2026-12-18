@@ -1440,8 +1440,7 @@ void InputReader::maybeAttachShmLocked(nsecs_t now) {
     ndk::ScopedAIBinder_DeathRecipient deathRecipient(
             AIBinder_DeathRecipient_new(&InputReader::onShmBinderDied));
     AIBinder_DeathRecipient_setOnUnlinked(deathRecipient.get(), &InputReader::onShmBinderUnlinked);
-    auto deathCookie = std::make_shared<ShmDeathCookie>();
-    deathCookie->reader = this;
+    auto deathCookie = std::make_shared<ShmDeathCookie>(this);
     auto* rawCookie = new std::shared_ptr<ShmDeathCookie>(deathCookie);
     const binder_status_t linkStatus =
             AIBinder_linkToDeath(binder.get(), deathRecipient.get(), rawCookie);

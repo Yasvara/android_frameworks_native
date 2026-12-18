@@ -336,6 +336,7 @@ private:
     };
 
     struct ShmDeathCookie {
+        explicit ShmDeathCookie(InputReader* r) : reader(r) {}
         std::mutex mutex;
         InputReader* reader GUARDED_BY(mutex) = nullptr;
     };
