@@ -23,6 +23,7 @@
 #include <input/PrintTools.h>
 
 #include <algorithm>
+#include <atomic>
 #include <unordered_set>
 
 #include "PointerChoreographer.h"
@@ -33,6 +34,8 @@
 namespace android {
 
 namespace {
+
+std::atomic<bool> gAnyShowTouchesEnabled{false};
 
 inline void notifyPointerDisplayChange(std::optional<std::tuple<ui::LogicalDisplayId, vec2>> change,
                                        PointerChoreographerPolicyInterface& policy) {
@@ -156,6 +159,17 @@ void PointerChoreographer::notifyKey(const NotifyKeyArgs& args) {
 }
 
 void PointerChoreographer::notifyMotion(const NotifyMotionArgs& args) {
+    if (isFromSource(args.source, AINPUT_SOURCE_TOUCHSCREEN) &&
+        MotionEvent::getActionMasked(args.action) == AMOTION_EVENT_ACTION_MOVE &&
+        !args.pointerProperties.empty() &&
+        !isFromMouse(args.source, args.pointerProperties[0].toolType) &&
+        !isFromTouchpad(args.source, args.pointerProperties[0].toolType) &&
+        !isFromDrawingTablet(args.source, args.pointerProperties[0].toolType) &&
+        !gAnyShowTouchesEnabled.load(std::memory_order_acquire)) {
+        mNextListener.notifyMotion(args);
+        return;
+    }
+
     NotifyMotionArgs newArgs = processMotion(args);
 
     mNextListener.notify(newArgs);
@@ -856,6 +870,9 @@ void PointerChoreographer::setShowTouchesEnabled(bool enabled) {
             return;
         }
         mShowTouchesEnabled = enabled;
+        gAnyShowTouchesEnabled.store(
+                mShowTouchesEnabled || !mDisplaysWithShowTouchesForceEnabled.empty(),
+                std::memory_order_release);
         pointerDisplayChange = updatePointerControllersLocked();
     } // release lock
 
@@ -875,6 +892,9 @@ void PointerChoreographer::setForceShowTouchesOnDisplay(ui::LogicalDisplayId dis
         } else {
             modified = mDisplaysWithShowTouchesForceEnabled.erase(displayId);
         }
+        gAnyShowTouchesEnabled.store(
+                mShowTouchesEnabled || !mDisplaysWithShowTouchesForceEnabled.empty(),
+                std::memory_order_release);
 
         pointerDisplayChange =
                 !mShowTouchesEnabled && modified ? updatePointerControllersLocked() : std::nullopt;

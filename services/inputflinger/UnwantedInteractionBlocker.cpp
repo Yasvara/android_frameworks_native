@@ -17,7 +17,9 @@
 #define LOG_TAG "UnwantedInteractionBlocker"
 #include "UnwantedInteractionBlocker.h"
 
+#include <android-base/properties.h>
 #include <android-base/stringprintf.h>
+#include <atomic>
 #include <com_android_input_flags.h>
 #include <ftl/enum.h>
 #include <input/Input.h>
@@ -93,6 +95,19 @@ static std::string toLower(std::string s) {
 static bool isFromTouchscreen(int32_t source) {
     return isFromSource(source, AINPUT_SOURCE_TOUCHSCREEN);
 }
+
+static bool isThpOssBackend() {
+    static const bool kIsOss =
+            android::base::GetProperty("persist.vendor.thp.backend", "") == "oss";
+    return kIsOss;
+}
+
+namespace {
+std::atomic<const UnwantedInteractionBlocker*> gThpOssFastPathInstance{nullptr};
+std::atomic<InputListenerInterface*> gThpOssNextListener{nullptr};
+std::atomic<size_t> gActiveTouchPointers{0};
+std::atomic<bool> gTouchBypassLatched{false};
+} // namespace
 
 static ::base::TimeTicks toChromeTimestamp(nsecs_t eventTime) {
     return ::base::TimeTicks::UnixEpoch() + ::base::TimeDelta::FromNanosecondsD(eventTime);
@@ -340,7 +355,15 @@ UnwantedInteractionBlocker::UnwantedInteractionBlocker(InputListenerInterface& l
 
 UnwantedInteractionBlocker::UnwantedInteractionBlocker(InputListenerInterface& listener,
                                                        bool enablePalmRejection)
-      : mQueuedListener(listener), mEnablePalmRejection(enablePalmRejection) {}
+      : mQueuedListener(listener), mEnablePalmRejection(enablePalmRejection) {
+    const UnwantedInteractionBlocker* expected = nullptr;
+    if (gThpOssFastPathInstance.compare_exchange_strong(expected, this,
+                                                        std::memory_order_acq_rel)) {
+        gActiveTouchPointers.store(0, std::memory_order_release);
+        gTouchBypassLatched.store(false, std::memory_order_release);
+        gThpOssNextListener.store(&listener, std::memory_order_release);
+    }
+}
 
 void UnwantedInteractionBlocker::notifyKey(const NotifyKeyArgs& args) {
     mQueuedListener.notifyKey(args);
@@ -348,6 +371,48 @@ void UnwantedInteractionBlocker::notifyKey(const NotifyKeyArgs& args) {
 }
 
 void UnwantedInteractionBlocker::notifyMotion(const NotifyMotionArgs& args) {
+    if (ENABLE_MULTI_DEVICE_INPUT && isFromTouchscreen(args.source) &&
+        gThpOssFastPathInstance.load(std::memory_order_acquire) == this) {
+        const size_t activePointers = gActiveTouchPointers.load(std::memory_order_acquire);
+        bool bypass = gTouchBypassLatched.load(std::memory_order_acquire);
+        // CRITICAL INVARIANT: latch bypass ONLY when active pointer count is 0
+        // (before ACTION_DOWN or after ACTION_UP/ACTION_CANCEL), never mid-gesture,
+        // so SlotState::processPointerId() can never hit LOG_ALWAYS_FATAL_IF.
+        if (activePointers == 0) {
+            bypass = isThpOssBackend();
+            gTouchBypassLatched.store(bypass, std::memory_order_release);
+        }
+
+        size_t newActivePointers = activePointers;
+        switch (MotionEvent::getActionMasked(args.action)) {
+            case AMOTION_EVENT_ACTION_DOWN:
+            case AMOTION_EVENT_ACTION_POINTER_DOWN:
+                newActivePointers = args.getPointerCount();
+                break;
+            case AMOTION_EVENT_ACTION_POINTER_UP:
+                newActivePointers = args.getPointerCount() > 0 ? args.getPointerCount() - 1 : 0;
+                break;
+            case AMOTION_EVENT_ACTION_UP:
+            case AMOTION_EVENT_ACTION_CANCEL:
+                newActivePointers = 0;
+                break;
+            default:
+                break;
+        }
+        gActiveTouchPointers.store(newActivePointers, std::memory_order_release);
+
+        if (bypass) {
+            ALOGD_IF(DEBUG_INBOUND_MOTION, "%s: %s", __func__, args.dump().c_str());
+            ALOGD_IF(DEBUG_OUTBOUND_MOTION, "%s: %s", __func__, args.dump().c_str());
+            if (InputListenerInterface* nextListener =
+                        gThpOssNextListener.load(std::memory_order_acquire);
+                nextListener != nullptr) {
+                nextListener->notifyMotion(args);
+                return;
+            }
+        }
+    }
+
     ALOGD_IF(DEBUG_INBOUND_MOTION, "%s: %s", __func__, args.dump().c_str());
     { // acquire lock
         std::scoped_lock lock(mLock);
@@ -400,6 +465,9 @@ void UnwantedInteractionBlocker::notifyVibratorState(const NotifyVibratorStateAr
     mQueuedListener.flush();
 }
 void UnwantedInteractionBlocker::notifyDeviceReset(const NotifyDeviceResetArgs& args) {
+    if (gThpOssFastPathInstance.load(std::memory_order_acquire) == this) {
+        gActiveTouchPointers.store(0, std::memory_order_release);
+    }
     { // acquire lock
         std::scoped_lock lock(mLock);
         auto it = mPalmRejectors.find(args.deviceId);
@@ -491,7 +559,14 @@ void UnwantedInteractionBlocker::monitor() {
     std::scoped_lock lock(mLock);
 }
 
-UnwantedInteractionBlocker::~UnwantedInteractionBlocker() {}
+UnwantedInteractionBlocker::~UnwantedInteractionBlocker() {
+    if (gThpOssFastPathInstance.load(std::memory_order_acquire) == this) {
+        gThpOssNextListener.store(nullptr, std::memory_order_release);
+        gActiveTouchPointers.store(0, std::memory_order_release);
+        gTouchBypassLatched.store(false, std::memory_order_release);
+        gThpOssFastPathInstance.store(nullptr, std::memory_order_release);
+    }
+}
 
 void SlotState::update(const NotifyMotionArgs& args) {
     for (size_t i = 0; i < args.getPointerCount(); i++) {

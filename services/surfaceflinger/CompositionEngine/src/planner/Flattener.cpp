@@ -53,6 +53,12 @@ bool isSameStack(const std::vector<const LayerState*>& incomingLayers,
         }
 
         if (incomingLayers[i]->isMoving() || incomingLayers[i]->isNewTopLayer()) {
+            const auto* outputLayer = incomingLayers[i]->getOutputLayer();
+            for (const auto& cachedSet : cachedSets) {
+                if (cachedSet.getHolePunchLayer() == outputLayer) {
+                    return false;
+                }
+            }
             continue;
         }
 
@@ -257,7 +263,7 @@ void Flattener::resetActivities(NonBufferHash hash, time_point now) {
 NonBufferHash Flattener::computeLayersHash() const{
     size_t hash = 0;
     for (const auto& layer : mLayers) {
-        android::hashCombineSingleHashed(hash, layer.getNonBufferHash());
+        plannerHashCombine(hash, layer.getNonBufferHash());
     }
     return hash;
 }

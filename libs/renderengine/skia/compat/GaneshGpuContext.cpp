@@ -116,6 +116,11 @@ void GaneshGpuContext::purgeUnlockedScratchResources() {
     mGrContext->purgeUnlockedResources(GrPurgeResourceOptions::kScratchResourcesOnly);
 }
 
+void GaneshGpuContext::purgeUnlockedResources() {
+    SFTRACE_CALL();
+    mGrContext->purgeUnlockedResources(GrPurgeResourceOptions::kAllResources);
+}
+
 void GaneshGpuContext::purgeResourcesNotUsedIn(std::chrono::milliseconds duration) {
     SFTRACE_CALL();
     mGrContext->performDeferredCleanup(duration);

@@ -39,6 +39,7 @@
 #include <private/android_projectid_config.h>
 
 #include "globals.h"  // extern variables.
+#include "installd_rs.h"
 #include "QuotaUtils.h"
 #include "SysTrace.h"
 
@@ -669,42 +670,12 @@ int calculate_tree_size(const std::string& path, int64_t* size, int32_t include_
  * 0 on success.
  */
 bool is_valid_package_name(const std::string& packageName) {
-    // This logic is borrowed from PackageParser.java
-    bool front = true;
-
-    auto it = packageName.begin();
-    for (; it != packageName.end() && *it != '-'; it++) {
-        char c = *it;
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-            front = false;
-            continue;
-        }
-        if (!front) {
-            if ((c >= '0' && c <= '9') || c == '_') {
-                continue;
-            }
-        }
-        if (c == '.') {
-            front = true;
-            continue;
-        }
-        LOG(WARNING) << "Bad package character " << c << " in " << packageName;
+    // Accelerated via libinstalld_rs (NEON ASCII range pre-filter + AOSP PackageParser rules).
+    if (!installd_rs_validate_package_name(
+            reinterpret_cast<const uint8_t*>(packageName.data()), packageName.size())) {
+        LOG(WARNING) << "Invalid package name: " << packageName;
         return false;
     }
-
-    if (front) {
-        LOG(WARNING) << "Missing separator in " << packageName;
-        return false;
-    }
-
-    for (; it != packageName.end(); it++) {
-        char c = *it;
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) continue;
-        if ((c >= '0' && c <= '9') || c == '_' || c == '-' || c == '=') continue;
-        LOG(WARNING) << "Bad suffix character " << c << " in " << packageName;
-        return false;
-    }
-
     return true;
 }
 
@@ -828,6 +799,24 @@ int delete_dir_contents(const char* pathname, int also_delete_dir,
                         bool ignore_if_missing) {
     auto trace_name = StringPrintf("delete_dir_contents path=%s", pathname ? pathname : "null");
     ScopedTrace tracer(trace_name.c_str());
+
+    // Fast-path: bounded parallel symlink-proof directory deletion via libinstalld_rs
+    // (SM8735 Cortex-A720/X4, max 4 workers) when no custom exclusion predicate is set.
+    if (exclusion_predicate == nullptr && pathname != nullptr && pathname[0] != '\0') {
+        const std::string_view path_sv(pathname);
+        uint64_t removed = 0;
+        const int32_t rc = installd_rs_delete_dir_contents(
+                reinterpret_cast<const uint8_t*>(path_sv.data()), path_sv.size(),
+                4 /* max_workers */, also_delete_dir != 0, &removed);
+        if (rc == 0) {
+            return 0;
+        }
+        if (ignore_if_missing && rc == -ENOENT) {
+            return 0;
+        }
+        ALOGE("libinstalld_rs delete_dir_contents failed for %s: %s\n", pathname, strerror(-rc));
+        return rc;
+    }
 
     int res = 0;
     DIR* d;

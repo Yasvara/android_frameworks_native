@@ -7317,6 +7317,13 @@ SurfaceFlinger::setPhysicalDisplayPowerModeAsync(const sp<DisplayDevice>& displa
                     mVisibleRegionsDirty = true;
                     // from this point on, SF will stop drawing on this
                     // display
+                    const auto& displays = FTL_FAKE_GUARD(mStateLock, mDisplays);
+                    const bool allDisplaysOff = std::none_of(
+                            displays.begin(), displays.end(),
+                            [](const auto& pair) { return pair.second->isPoweredOn(); });
+                    if (allDisplaysOff && mRenderEngine) {
+                        mRenderEngine->purgeUnlockedResources();
+                    }
                 })};
 
     } else if (mode == hal::PowerMode::DOZE || mode == hal::PowerMode::ON) {

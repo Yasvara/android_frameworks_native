@@ -45,6 +45,7 @@ public:
 
     void setResourceCacheLimit(size_t maxResourceBytes) override;
     void purgeUnlockedScratchResources() override;
+    void purgeUnlockedResources() override;
     void purgeResourcesNotUsedIn(std::chrono::milliseconds) override;
     void resetContextIfApplicable() override;
 

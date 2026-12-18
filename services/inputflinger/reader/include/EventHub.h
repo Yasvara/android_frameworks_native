@@ -17,6 +17,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <climits>
 #include <filesystem>
@@ -414,6 +415,18 @@ public:
 
     /* Get the wakeup event count for an input device, if it is available. */
     virtual std::optional<int64_t> getKernelWakeupEventCount(RawDeviceId deviceId) const = 0;
+
+    /* Register an eventfd for the SHM touch fast-path. */
+    virtual status_t registerShmEventFd(int /*eventFd*/) { return INVALID_OPERATION; }
+
+    /* Unregister a previously registered SHM eventfd. */
+    virtual void unregisterShmEventFd(int /*eventFd*/) {}
+
+    /* Consume and clear the SHM ready flag set when getEvents() wakes on the SHM eventfd. */
+    virtual bool consumeShmReadyFlag() { return false; }
+
+    /* Consume and clear the SHM error/hangup flag set on EPOLLHUP/EPOLLERR. */
+    virtual bool consumeShmErrorFlag() { return false; }
 };
 
 /** A bitset with additional utility methods. */
@@ -631,6 +644,11 @@ public:
 
     std::optional<int64_t> getKernelWakeupEventCount(RawDeviceId deviceId) const override final;
 
+    status_t registerShmEventFd(int eventFd) override final;
+    void unregisterShmEventFd(int eventFd) override final;
+    bool consumeShmReadyFlag() override final;
+    bool consumeShmErrorFlag() override final;
+
     ~EventHub() override;
 
 private:
@@ -846,6 +864,9 @@ private:
     int mINotifyFd;
     int mWakeReadPipeFd;
     int mWakeWritePipeFd;
+    int mShmEventFd GUARDED_BY(mLock) = -1;
+    std::atomic<bool> mShmReady{false};
+    std::atomic<bool> mShmError{false};
 
     int mDeviceInputWd;
     int mDeviceWd = -1;

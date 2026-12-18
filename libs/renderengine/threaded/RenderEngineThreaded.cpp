@@ -289,6 +289,20 @@ void RenderEngineThreaded::cleanupPostRender() {
     mCondition.notify_one();
 }
 
+void RenderEngineThreaded::purgeUnlockedResources() {
+    // Runs asynchronously on the RenderEngine thread so callers (such as SurfaceFlinger
+    // transitioning to PowerMode::OFF) are never blocked and GPU contexts are only accessed
+    // from their owning thread.
+    {
+        std::lock_guard lock(mThreadMutex);
+        mFunctionCalls.push([](renderengine::RenderEngine& instance) {
+            SFTRACE_NAME("REThreaded::purgeUnlockedResources");
+            instance.purgeUnlockedResources();
+        });
+    }
+    mCondition.notify_one();
+}
+
 bool RenderEngineThreaded::canSkipPostRenderCleanup() const {
     return !mNeedsPostRenderCleanup;
 }

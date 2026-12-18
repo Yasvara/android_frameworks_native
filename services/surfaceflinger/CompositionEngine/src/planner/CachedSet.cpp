@@ -346,6 +346,14 @@ bool CachedSet::requiresHolePunch() const {
         return false;
     }
 
+    // Moving or newly-added top layers have their geometry excluded from Flattener
+    // invalidation (layer_caching_geometry_changes / layer_caching_new_layer_exclusion).
+    // Punching a hole for them would bake a stale hole into the underlying CachedSet
+    // while the layer moves (e.g., Recents live tile).
+    if (mLayers[0].getState()->isMoving() || mLayers[0].getState()->isNewTopLayer()) {
+        return false;
+    }
+
     if (hasKnownColorShift()) {
         return false;
     }

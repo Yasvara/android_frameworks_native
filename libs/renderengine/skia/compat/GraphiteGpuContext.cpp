@@ -200,6 +200,12 @@ void GraphiteGpuContext::purgeUnlockedScratchResources() {
     mRecorder->freeGpuResources();
 }
 
+void GraphiteGpuContext::purgeUnlockedResources() {
+    SFTRACE_CALL();
+    mContext->freeGpuResources();
+    mRecorder->freeGpuResources();
+}
+
 void GraphiteGpuContext::purgeResourcesNotUsedIn(std::chrono::milliseconds duration) {
     SFTRACE_CALL();
     mContext->performDeferredCleanup(duration);

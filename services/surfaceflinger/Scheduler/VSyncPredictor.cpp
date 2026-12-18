@@ -210,6 +210,10 @@ bool VSyncPredictor::updateOneSampleModel(nsecs_t timestamp) {
     if (status != LastVsyncStatus::Accepted) {
         if (status == LastVsyncStatus::Duplicated) {
             SFTRACE_INSTANT("duplicate timestamp");
+            if (getSampleSizeAndOldestVsync(timestamp).first >=
+                getMinSamplesRequiredForPrediction()) {
+                return true;
+            }
         } else {
             SFTRACE_INSTANT("timestamp rejected");
         }
@@ -244,15 +248,16 @@ bool VSyncPredictor::updateRegressionModel(nsecs_t timestamp) {
         // success so VSyncReactor does not re-enable HW vsync. Fewer than the minimum
         // samples still takes the learning reset below.
         const auto minSamplesForPrediction = getMinSamplesRequiredForPrediction();
+        const auto freshSamples = getSampleSizeAndOldestVsync(timestamp).first;
         if (validationResult == ValidationResult::kDuplicate &&
-            mTimestamps.size() >= minSamplesForPrediction) {
+            freshSamples >= minSamplesForPrediction) {
             return true;
         }
         // VSR could elect to ignore the incongruent timestamp or resetModel(). If ts is ignored,
         // don't insert this ts into mTimestamps ringbuffer. If we are still
         // in the learning phase we should just clear all timestamps and start
         // over.
-        if (mTimestamps.size() < minSamplesForPrediction) {
+        if (freshSamples < minSamplesForPrediction) {
             // Add the timestamp to mTimestamps before clearing it so we could
             // update mKnownTimestamp based on the new timestamp.
             mTimestamps.push_back(timestamp);

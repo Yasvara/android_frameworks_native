@@ -16,7 +16,12 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 
 #include <aidl/android/hardware/graphics/common/BufferUsage.h>
 #include <aidl/android/hardware/graphics/composer3/Composition.h>
@@ -47,6 +52,18 @@ struct hash<android::wp<T>> {
 } // namespace std
 
 namespace android::compositionengine::impl::planner {
+
+inline void plannerHashCombine(size_t& combinedHash, size_t value) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    const uint32_t lo =
+            __crc32cd(static_cast<uint32_t>(combinedHash), static_cast<uint64_t>(value));
+    const uint32_t hi = __crc32cd(static_cast<uint32_t>(combinedHash >> 32),
+                                  static_cast<uint64_t>(value) ^ 0x9e3779b97f4a7c15ULL);
+    combinedHash = (static_cast<size_t>(hi) << 32) | static_cast<size_t>(lo);
+#else
+    android::hashCombineSingleHashed(combinedHash, value);
+#endif
+}
 
 using LayerId = int32_t;
 

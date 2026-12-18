@@ -26,6 +26,7 @@
 #include <inttypes.h>
 #include <log/log.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #if defined(__linux__)
 #include <pthread.h>
@@ -47,6 +48,12 @@ namespace android {
 
 // Max number of elements to store in mEvents.
 static constexpr size_t MAX_EVENTS = 5;
+
+namespace {
+std::atomic<const InputProcessor*> gFastPathInstance{nullptr};
+std::atomic<InputListenerInterface*> gFastPathNextListener{nullptr};
+std::atomic<bool> gHasMotionClassifier{false};
+} // namespace
 
 template <class K, class V>
 static V getValueForKey(const std::unordered_map<K, V>& map, K key, V defaultValue) {
@@ -364,7 +371,13 @@ void MotionClassifier::monitor() {
 
 // --- InputProcessor ---
 
-InputProcessor::InputProcessor(InputListenerInterface& listener) : mQueuedListener(listener) {}
+InputProcessor::InputProcessor(InputListenerInterface& listener) : mQueuedListener(listener) {
+    const InputProcessor* expected = nullptr;
+    if (gFastPathInstance.compare_exchange_strong(expected, this, std::memory_order_acq_rel)) {
+        gHasMotionClassifier.store(false, std::memory_order_release);
+        gFastPathNextListener.store(&listener, std::memory_order_release);
+    }
+}
 
 void InputProcessor::onBinderDied(void* cookie) {
     InputProcessor* processor = static_cast<InputProcessor*>(cookie);
@@ -437,6 +450,16 @@ void InputProcessor::notifyKey(const NotifyKeyArgs& args) {
 }
 
 void InputProcessor::notifyMotion(const NotifyMotionArgs& args) {
+    if (gFastPathInstance.load(std::memory_order_acquire) == this &&
+        !gHasMotionClassifier.load(std::memory_order_acquire)) {
+        if (InputListenerInterface* nextListener =
+                    gFastPathNextListener.load(std::memory_order_acquire);
+            nextListener != nullptr) {
+            nextListener->notifyMotion(args);
+            return;
+        }
+    }
+
     { // acquire lock
         std::scoped_lock lock(mLock);
         // MotionClassifier is only used for touch events, for now
@@ -509,6 +532,9 @@ void InputProcessor::setMotionClassifierLocked(
         mHalDeathRecipient = nullptr;
     }
     mMotionClassifier = std::move(motionClassifier);
+    if (gFastPathInstance.load(std::memory_order_acquire) == this) {
+        gHasMotionClassifier.store(mMotionClassifier != nullptr, std::memory_order_release);
+    }
 }
 
 void InputProcessor::dump(std::string& dump) {
@@ -528,6 +554,12 @@ void InputProcessor::monitor() {
     if (mMotionClassifier) mMotionClassifier->monitor();
 }
 
-InputProcessor::~InputProcessor() {}
+InputProcessor::~InputProcessor() {
+    if (gFastPathInstance.load(std::memory_order_acquire) == this) {
+        gFastPathNextListener.store(nullptr, std::memory_order_release);
+        gHasMotionClassifier.store(false, std::memory_order_release);
+        gFastPathInstance.store(nullptr, std::memory_order_release);
+    }
+}
 
 } // namespace android

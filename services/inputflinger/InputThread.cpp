@@ -17,8 +17,18 @@
 #include "InputThread.h"
 
 #include <functional>
+#if defined(__ANDROID__)
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <ios>
+#include <sched.h>
+#endif
 
 #include <android-base/logging.h>
+#if defined(__ANDROID__)
+#include <android-base/properties.h>
+#endif
 #include <jni.h>
 #include <processgroup/processgroup.h>
 
@@ -30,6 +40,54 @@ bool applyInputEventProfile() {
     static constexpr pid_t CURRENT_THREAD = 0;
     return SetTaskProfiles(CURRENT_THREAD, {"InputPolicy"});
 }
+
+#if defined(__ANDROID__)
+void applyRealtimeSchedulingAndAffinity(const std::string& threadName) {
+    struct sched_param param = {};
+    param.sched_priority = 4;
+    if (sched_setscheduler(0, SCHED_FIFO, &param) != 0) {
+        const int err = errno;
+        LOG(WARNING) << "Failed to set SCHED_FIFO priority 4 for " << threadName
+                     << " (errno=" << err << ": " << strerror(err)
+                     << "); falling back to default scheduling";
+    }
+
+    // SM8735 Gold+ cores cpu3-4 (3.014 GHz): mask (1 << 3) | (1 << 4) = 0x18.
+    constexpr unsigned long kDefaultGoldPlusCpuMask = (1UL << 3) | (1UL << 4);
+    unsigned long cpuMask = kDefaultGoldPlusCpuMask;
+    const std::string propVal =
+            android::base::GetProperty("persist.vendor.thp.input_cpu_mask", "");
+    if (!propVal.empty()) {
+        char* endPtr = nullptr;
+        errno = 0;
+        const unsigned long parsed = std::strtoul(propVal.c_str(), &endPtr, 16);
+        if (errno == 0 && endPtr != propVal.c_str() && *endPtr == '\0' && parsed != 0) {
+            cpuMask = parsed;
+        } else {
+            LOG(WARNING) << "Invalid persist.vendor.thp.input_cpu_mask='" << propVal
+                         << "'; using default 0x" << std::hex << kDefaultGoldPlusCpuMask
+                         << std::dec;
+        }
+    }
+
+    cpu_set_t cpuSet;
+    CPU_ZERO(&cpuSet);
+    const int maxBits = static_cast<int>(sizeof(cpuMask) * 8);
+    for (int cpu = 0; cpu < CPU_SETSIZE && cpu < maxBits; ++cpu) {
+        if ((cpuMask & (1UL << cpu)) != 0) {
+            CPU_SET(cpu, &cpuSet);
+        }
+    }
+    if (CPU_COUNT(&cpuSet) > 0) {
+        if (sched_setaffinity(0, sizeof(cpuSet), &cpuSet) != 0) {
+            const int err = errno;
+            LOG(WARNING) << "Failed to pin " << threadName << " to CPU mask 0x" << std::hex
+                         << cpuMask << std::dec << " (errno=" << err << ": " << strerror(err)
+                         << "); continuing without affinity pinning";
+        }
+    }
+}
+#endif
 
 class JvmAttacher {
 public:
@@ -67,6 +125,9 @@ InputThread::InputThread(std::string name, std::function<void()> loop, std::func
         if (isInCriticalPath) {
             const bool applied = applyInputEventProfile();
             LOG_IF(ERROR, !applied) << "Couldn't apply input policy profile for " << name;
+#if defined(__ANDROID__)
+            applyRealtimeSchedulingAndAffinity(name);
+#endif
         }
 
         JvmAttacher jvmAttacher(vm, name);

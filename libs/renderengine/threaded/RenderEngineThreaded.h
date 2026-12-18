@@ -53,6 +53,7 @@ public:
     bool supportsProtectedContextRecovery() const override;
     bool isProtectedContextInTeardown() const override;
     void cleanupPostRender() override;
+    void purgeUnlockedResources() override;
 
     std::future<void> drainOOPRBuffers(const std::vector<OoprLayer>& layers) override;
 

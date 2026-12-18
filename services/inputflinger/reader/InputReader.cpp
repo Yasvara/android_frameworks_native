@@ -23,7 +23,17 @@
 #include <android-base/stringprintf.h>
 #include <com_android_input_flags.h>
 #if defined(__ANDROID__)
+#include <aidl/vendor/yasvara/touch/TouchShmChannel.h>
+#include <android-base/properties.h>
+#include <android/binder_ibinder.h>
+#include <android/binder_manager.h>
 #include <gui/SurfaceComposerClient.h>
+#include <inputflinger_bootstrap.rs.h>
+#include <sys/mman.h>
+#include <ui/Transform.h>
+#include <algorithm>
+#include <array>
+#include <cerrno>
 #endif
 #include <android/gui/WindowInfosUpdate.h>
 #include <input/DisplayTopologyGraph.h>
@@ -128,6 +138,56 @@ std::optional<DeviceId> getDeviceIdOfNewGesture(const NotifyArgs& args) {
     return std::nullopt;
 }
 
+#if defined(__ANDROID__)
+constexpr const char* kThpShmServiceName = "vendor.yasvara.touch.ITouchShm/default";
+constexpr const char* kThpBackendProp = "persist.vendor.thp.backend";
+constexpr const char* kThpBackendOss = "oss";
+constexpr const char* kShmSuppressedDeviceName = "NVTCapacitiveTouchScreen";
+
+constexpr nsecs_t kShmInitialBackoffNs = 250'000'000LL;
+constexpr nsecs_t kShmMaxBackoffNs = 4'000'000'000LL;
+constexpr size_t kShmDrainBatchSize = 64;
+
+constexpr uint8_t kThpShmActionDown = 1u;
+constexpr uint8_t kThpShmActionMove = 2u;
+constexpr uint8_t kThpShmActionUp = 3u;
+constexpr uint8_t kThpShmActionCancel = 4u;
+constexpr uint8_t kThpShmToolPalm = 1u;
+
+AIBinder_Class* getShmClientTokenClass() {
+    static AIBinder_Class* sClass = AIBinder_Class_define(
+            "vendor.yasvara.touch.InputReaderClientToken",
+            [](void* args) -> void* { return args; },
+            [](void* /*userData*/) {},
+            [](AIBinder* /*binder*/, transaction_code_t /*code*/, const AParcel* /*in*/,
+               AParcel* /*out*/) -> binder_status_t { return STATUS_UNKNOWN_TRANSACTION; });
+    return sClass;
+}
+
+PointerCoords makeShmPointerCoords(const ShmTouchPointOut& pt) {
+    PointerCoords coords;
+    coords.clear();
+    coords.setAxisValue(AMOTION_EVENT_AXIS_X, pt.x);
+    coords.setAxisValue(AMOTION_EVENT_AXIS_Y, pt.y);
+    const float pressure = pt.pressure > 0
+            ? std::clamp(static_cast<float>(pt.pressure) / 255.0f, 0.0f, 1.0f)
+            : 1.0f;
+    coords.setAxisValue(AMOTION_EVENT_AXIS_PRESSURE, pressure);
+    coords.setAxisValue(AMOTION_EVENT_AXIS_TOUCH_MAJOR, static_cast<float>(pt.major));
+    coords.setAxisValue(AMOTION_EVENT_AXIS_TOUCH_MINOR, static_cast<float>(pt.minor));
+    coords.setAxisValue(AMOTION_EVENT_AXIS_SIZE, 0.0f);
+    return coords;
+}
+
+PointerProperties makeShmPointerProperties(const ShmTouchPointOut& pt) {
+    PointerProperties props;
+    props.clear();
+    props.id = static_cast<int32_t>(pt.slot);
+    props.toolType = (pt.tool_type == kThpShmToolPalm) ? ToolType::PALM : ToolType::FINGER;
+    return props;
+}
+#endif
+
 } // namespace
 
 // --- InputReader ---
@@ -158,7 +218,12 @@ InputReader::InputReader(std::shared_ptr<EventHubInterface> eventHub,
     updateGlobalMetaStateLocked();
 }
 
-InputReader::~InputReader() {}
+InputReader::~InputReader() {
+#if defined(__ANDROID__)
+    std::scoped_lock _l(mLock);
+    detachShmLocked(/*binderDied=*/false);
+#endif
+}
 
 status_t InputReader::start() {
     if (mThread) {
@@ -188,6 +253,12 @@ status_t InputReader::stop() {
     SurfaceComposerClient::getDefault()->removeWindowInfosListener(mWindowListener);
 #endif
     mThread.reset();
+#if defined(__ANDROID__)
+    {
+        std::scoped_lock _l(mLock);
+        detachShmLocked(/*binderDied=*/false);
+    }
+#endif
     return OK;
 }
 
@@ -213,6 +284,26 @@ void InputReader::loopOnce() {
             nsecs_t now = systemTime(SYSTEM_TIME_MONOTONIC);
             timeoutMillis = toMillisecondTimeoutDelay(now, mNextTimeout);
         }
+
+#if defined(__ANDROID__)
+        const nsecs_t preSleepNow = systemTime(SYSTEM_TIME_MONOTONIC);
+        if (!mShmActive.load(std::memory_order_acquire)) {
+            maybeAttachShmLocked(preSleepNow);
+            if (!mShmActive.load(std::memory_order_acquire) && mShmNextAttachAttemptTime > 0) {
+                const int32_t retryTimeout =
+                        toMillisecondTimeoutDelay(preSleepNow, mShmNextAttachAttemptTime);
+                if (timeoutMillis < 0 || retryTimeout < timeoutMillis) {
+                    timeoutMillis = retryTimeout;
+                }
+            }
+        }
+        if (mShmActive.load(std::memory_order_acquire) && mShmRingPtr != nullptr) {
+            const bool safeToSleep = thp_shm_set_sleeping(mShmRingPtr, true);
+            if (!safeToSleep) {
+                timeoutMillis = 0;
+            }
+        }
+#endif
     } // release lock
 
     std::vector<RawEvent> events = mEventHub->getEvents(timeoutMillis);
@@ -220,6 +311,25 @@ void InputReader::loopOnce() {
     { // acquire lock
         std::scoped_lock _l(mLock);
         mReaderIsAliveCondition.notify_all();
+
+#if defined(__ANDROID__)
+        if (mShmRingPtr != nullptr) {
+            thp_shm_set_sleeping(mShmRingPtr, false);
+        }
+        const bool shmError = mEventHub->consumeShmErrorFlag();
+        const bool shmReady = mEventHub->consumeShmReadyFlag();
+        const bool binderDied = mShmBinderDied.exchange(false, std::memory_order_acq_rel);
+        if (mShmActive.load(std::memory_order_acquire)) {
+            const nsecs_t shmNow = systemTime(SYSTEM_TIME_MONOTONIC);
+            if (shmError || binderDied) {
+                handleShmDisconnectLocked(shmNow, binderDied);
+            } else if (shmReady || mShmRingPtr != nullptr) {
+                drainShmEventsLocked(shmNow);
+            }
+        } else if (binderDied) {
+            detachShmLocked(/*binderDied=*/true);
+        }
+#endif
 
         if (!events.empty()) {
             mPendingArgs += processEventsLocked(events.data(), events.size());
@@ -363,9 +473,22 @@ void InputReader::addDeviceLocked(nsecs_t when, RawDeviceId eventHubId) {
     if (mEventHub->getDeviceClasses(eventHubId).test(InputDeviceClass::SENSOR)) {
         mEventHub->disableDevice(eventHubId);
     }
+
+#if defined(__ANDROID__)
+    if (identifier.name.find(kShmSuppressedDeviceName) != std::string::npos) {
+        if (std::find(mShmSuppressedEventHubIds.begin(), mShmSuppressedEventHubIds.end(),
+                      eventHubId) == mShmSuppressedEventHubIds.end()) {
+            mShmSuppressedEventHubIds.push_back(eventHubId);
+        }
+        mShmTouchDeviceId = device->getId();
+    }
+#endif
 }
 
 void InputReader::removeDeviceLocked(nsecs_t when, RawDeviceId eventHubId) {
+#if defined(__ANDROID__)
+    std::erase(mShmSuppressedEventHubIds, eventHubId);
+#endif
     auto deviceIt = mDevices.find(eventHubId);
     if (deviceIt == mDevices.end()) {
         ALOGW("Ignoring spurious device removed event for eventHubId %d.", eventHubId);
@@ -436,6 +559,13 @@ std::shared_ptr<InputDevice> InputReader::createDeviceLocked(
 std::list<NotifyArgs> InputReader::processEventsForDeviceLocked(RawDeviceId eventHubId,
                                                                 const RawEvent* rawEvents,
                                                                 size_t count) {
+#if defined(__ANDROID__)
+    if (mShmActive.load(std::memory_order_acquire) &&
+        std::find(mShmSuppressedEventHubIds.begin(), mShmSuppressedEventHubIds.end(), eventHubId) !=
+                mShmSuppressedEventHubIds.end()) {
+        return {};
+    }
+#endif
     auto deviceIt = mDevices.find(eventHubId);
     if (deviceIt == mDevices.end()) {
         ALOGW("Discarding event for unknown eventHubId %d.", eventHubId);
@@ -1204,5 +1334,447 @@ int32_t InputReader::ContextImpl::getNextId() const {
 KeyboardClassifier& InputReader::ContextImpl::getKeyboardClassifier() {
     return *mReader->mKeyboardClassifier;
 }
+
+#if defined(__ANDROID__)
+void InputReader::onShmBinderDied(void* cookie) {
+    auto* holder = static_cast<std::shared_ptr<ShmDeathCookie>*>(cookie);
+    if (holder == nullptr || *holder == nullptr) {
+        return;
+    }
+    ShmDeathCookie& state = **holder;
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.reader != nullptr) {
+        state.reader->mShmBinderDied.store(true, std::memory_order_release);
+        state.reader->mEventHub->wake();
+    }
+}
+
+void InputReader::onShmBinderUnlinked(void* cookie) {
+    delete static_cast<std::shared_ptr<ShmDeathCookie>*>(cookie);
+}
+
+void InputReader::maybeAttachShmLocked(nsecs_t now) {
+    if (mShmActive.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (mShmNextAttachAttemptTime > now) {
+        return;
+    }
+
+    const std::string backend = android::base::GetProperty(kThpBackendProp, "");
+    if (backend != kThpBackendOss) {
+        mShmNextAttachAttemptTime = 0;
+        return;
+    }
+
+    auto scheduleRetry = [this, now]() REQUIRES(mLock) {
+        mShmNextAttachAttemptTime = now + mShmAttachBackoffNs;
+        mShmAttachBackoffNs = std::min(mShmAttachBackoffNs * 2, kShmMaxBackoffNs);
+    };
+
+    ndk::SpAIBinder binder(AServiceManager_checkService(kThpShmServiceName));
+    if (binder.get() == nullptr) {
+        scheduleRetry();
+        return;
+    }
+
+    std::shared_ptr<aidl::vendor::yasvara::touch::ITouchShm> service =
+            aidl::vendor::yasvara::touch::ITouchShm::fromBinder(binder);
+    if (service == nullptr) {
+        ALOGW("THP SHM: failed to wrap ITouchShm binder");
+        scheduleRetry();
+        return;
+    }
+
+    ndk::SpAIBinder clientToken(AIBinder_new(getShmClientTokenClass(), nullptr));
+    if (clientToken.get() == nullptr) {
+        ALOGW("THP SHM: failed to allocate local client token binder");
+        scheduleRetry();
+        return;
+    }
+
+    aidl::vendor::yasvara::touch::TouchShmChannel channel;
+    const ndk::ScopedAStatus status = service->attachConsumer(/*touchId=*/0, clientToken, &channel);
+    if (!status.isOk()) {
+        ALOGW("THP SHM: attachConsumer failed: %s", status.getDescription().c_str());
+        scheduleRetry();
+        return;
+    }
+
+    const int ringFd = channel.ringMemfd.get();
+    const int notifyFd = channel.notifyEventfd.get();
+    if (ringFd < 0 || notifyFd < 0 || channel.ringSizeBytes <= 0) {
+        ALOGW("THP SHM: invalid channel metadata (ringFd=%d, notifyFd=%d, bytes=%d)", ringFd,
+              notifyFd, channel.ringSizeBytes);
+        (void)service->detachConsumer(/*touchId=*/0, clientToken);
+        scheduleRetry();
+        return;
+    }
+
+    const size_t ringSize = static_cast<size_t>(channel.ringSizeBytes);
+    void* mapped = ::mmap(nullptr, ringSize, PROT_READ | PROT_WRITE, MAP_SHARED, ringFd, 0);
+    if (mapped == MAP_FAILED) {
+        ALOGW("THP SHM: mmap(%zu) failed: errno=%d", ringSize, errno);
+        (void)service->detachConsumer(/*touchId=*/0, clientToken);
+        scheduleRetry();
+        return;
+    }
+
+    auto* ringPtr = static_cast<uint8_t*>(mapped);
+    if (!thp_shm_is_valid(ringPtr)) {
+        ALOGW("THP SHM: mapped ring failed ABI validation");
+        ::munmap(mapped, ringSize);
+        (void)service->detachConsumer(/*touchId=*/0, clientToken);
+        scheduleRetry();
+        return;
+    }
+
+    if (mEventHub->registerShmEventFd(notifyFd) != OK) {
+        ALOGW("THP SHM: failed to register notifyEventfd %d with EventHub", notifyFd);
+        ::munmap(mapped, ringSize);
+        (void)service->detachConsumer(/*touchId=*/0, clientToken);
+        scheduleRetry();
+        return;
+    }
+
+    ndk::ScopedAIBinder_DeathRecipient deathRecipient(
+            AIBinder_DeathRecipient_new(&InputReader::onShmBinderDied));
+    AIBinder_DeathRecipient_setOnUnlinked(deathRecipient.get(), &InputReader::onShmBinderUnlinked);
+    auto deathCookie = std::make_shared<ShmDeathCookie>();
+    deathCookie->reader = this;
+    auto* rawCookie = new std::shared_ptr<ShmDeathCookie>(deathCookie);
+    const binder_status_t linkStatus =
+            AIBinder_linkToDeath(binder.get(), deathRecipient.get(), rawCookie);
+    if (linkStatus != STATUS_OK) {
+        ALOGW("THP SHM: AIBinder_linkToDeath failed (status=%d)", linkStatus);
+        delete rawCookie;
+        rawCookie = nullptr;
+        deathCookie.reset();
+    }
+
+    mShmService = std::move(service);
+    mShmClientToken = std::move(clientToken);
+    mShmDeathRecipient = std::move(deathRecipient);
+    mShmDeathCookie = std::move(deathCookie);
+    mShmDeathRawCookie = rawCookie;
+    mShmRingMemfd = std::move(channel.ringMemfd);
+    mShmNotifyEventfd = std::move(channel.notifyEventfd);
+    mShmRingPtr = ringPtr;
+    mShmRingSizeBytes = ringSize;
+    mShmMaxX = channel.maxX;
+    mShmMaxY = channel.maxY;
+    mShmAttachBackoffNs = kShmInitialBackoffNs;
+    mShmNextAttachAttemptTime = 0;
+    mShmBinderDied.store(false, std::memory_order_release);
+    mShmActive.store(true, std::memory_order_release);
+
+    ALOGI("THP SHM: attached (bytes=%zu, max=%dx%d, rate=%dHz, gen=%d)", mShmRingSizeBytes,
+          mShmMaxX, mShmMaxY, channel.targetRateHz, channel.generation);
+}
+
+void InputReader::detachShmLocked(bool binderDied) {
+    mShmActive.store(false, std::memory_order_release);
+
+    if (mShmDeathCookie != nullptr) {
+        std::lock_guard<std::mutex> cookieLock(mShmDeathCookie->mutex);
+        mShmDeathCookie->reader = nullptr;
+    }
+
+    if (mShmNotifyEventfd.get() >= 0) {
+        mEventHub->unregisterShmEventFd(mShmNotifyEventfd.get());
+    }
+
+    if (mShmService != nullptr) {
+        if (mShmDeathRecipient.get() != nullptr && mShmDeathRawCookie != nullptr) {
+            AIBinder_unlinkToDeath(mShmService->asBinder().get(), mShmDeathRecipient.get(),
+                                   mShmDeathRawCookie);
+        }
+        if (!binderDied && mShmClientToken.get() != nullptr) {
+            (void)mShmService->detachConsumer(/*touchId=*/0, mShmClientToken);
+        }
+    }
+
+    if (mShmRingPtr != nullptr && mShmRingSizeBytes > 0) {
+        thp_shm_set_sleeping(mShmRingPtr, false);
+        ::munmap(mShmRingPtr, mShmRingSizeBytes);
+    }
+
+    mShmRingPtr = nullptr;
+    mShmRingSizeBytes = 0;
+    mShmMaxX = 0;
+    mShmMaxY = 0;
+    mShmRingMemfd.set(-1);
+    mShmNotifyEventfd.set(-1);
+    mShmDeathRawCookie = nullptr;
+    mShmDeathCookie.reset();
+    mShmDeathRecipient.set(nullptr);
+    mShmClientToken.set(nullptr);
+    mShmService.reset();
+    mShmActivePointers.clear();
+    mShmDownTime = 0;
+}
+
+void InputReader::handleShmDisconnectLocked(nsecs_t now, bool binderDied) {
+    ALOGW("THP SHM: disconnecting (binderDied=%d); falling back to evdev", binderDied ? 1 : 0);
+
+    if (!mShmActivePointers.empty()) {
+        const std::optional<DisplayViewport> viewport =
+                mConfig.getDisplayViewportByType(ViewportType::INTERNAL);
+        const ui::LogicalDisplayId displayId =
+                viewport ? viewport->displayId : ui::LogicalDisplayId::DEFAULT;
+        emitShmMotionLocked(now, now, AMOTION_EVENT_ACTION_CANCEL, /*policyFlags=*/{}, displayId,
+                            1.0f, 1.0f);
+    }
+
+    detachShmLocked(binderDied);
+    mShmNextAttachAttemptTime = now + mShmAttachBackoffNs;
+    mShmAttachBackoffNs = std::min(mShmAttachBackoffNs * 2, kShmMaxBackoffNs);
+}
+
+void InputReader::emitShmMotionLocked(nsecs_t eventTime, nsecs_t readTime, int32_t action,
+                                      ftl::Flags<PolicyFlag> policyFlags,
+                                      ui::LogicalDisplayId displayId, float xPrecision,
+                                      float yPrecision) {
+    if (mShmActivePointers.empty()) {
+        return;
+    }
+
+    std::vector<PointerProperties> props;
+    std::vector<PointerCoords> coords;
+    props.reserve(mShmActivePointers.size());
+    coords.reserve(mShmActivePointers.size());
+    for (const auto& [pointerId, state] : mShmActivePointers) {
+        (void)pointerId;
+        props.push_back(state.properties);
+        coords.push_back(state.coords);
+    }
+
+    mPendingArgs.emplace_back(NotifyMotionArgs{
+            mContext.getNextId(),
+            eventTime,
+            readTime,
+            mShmTouchDeviceId,
+            AINPUT_SOURCE_TOUCHSCREEN,
+            displayId,
+            policyFlags,
+            action,
+            /*actionButton=*/0,
+            /*flags=*/{},
+            mGlobalMetaState,
+            /*buttonState=*/0,
+            MotionClassification::NONE,
+            static_cast<uint32_t>(props.size()),
+            props.data(),
+            coords.data(),
+            xPrecision,
+            yPrecision,
+            AMOTION_EVENT_INVALID_CURSOR_POSITION,
+            AMOTION_EVENT_INVALID_CURSOR_POSITION,
+            mShmDownTime,
+            /*videoFrames=*/{},
+    });
+}
+
+void InputReader::drainShmEventsLocked(nsecs_t now) {
+    if (mShmRingPtr == nullptr) {
+        return;
+    }
+
+    thp_shm_update_heartbeat(mShmRingPtr, static_cast<uint64_t>(now));
+
+    const std::optional<DisplayViewport> viewport =
+            mConfig.getDisplayViewportByType(ViewportType::INTERNAL);
+    ui::LogicalDisplayId displayId = ui::LogicalDisplayId::DEFAULT;
+    ShmAffineTransform tf{
+            .a = 1.0f,
+            .b = 0.0f,
+            .tx = 0.0f,
+            .c = 0.0f,
+            .d = 1.0f,
+            .ty = 0.0f,
+            .min_x = 0.0f,
+            .max_x = 1279.0f,
+            .min_y = 0.0f,
+            .max_y = 2771.0f,
+    };
+    float xPrecision = 1.0f;
+    float yPrecision = 1.0f;
+
+    if (viewport && viewport->deviceWidth > 0 && viewport->deviceHeight > 0) {
+        displayId = viewport->displayId;
+        constexpr auto isRotated = [](const ui::Transform::RotationFlags& rot) {
+            return rot == ui::Transform::ROT_90 || rot == ui::Transform::ROT_270;
+        };
+        const auto viewportRotation = ui::Transform::toRotationFlags(-viewport->orientation);
+        const int32_t rawW = mShmMaxX > 0 ? (mShmMaxX + 1) : viewport->deviceWidth;
+        const int32_t rawH = mShmMaxY > 0 ? (mShmMaxY + 1) : viewport->deviceHeight;
+        const ui::Size rotatedRawSize =
+                isRotated(viewportRotation) ? ui::Size{rawH, rawW} : ui::Size{rawW, rawH};
+        const auto rotateInRaw = ui::Transform(viewportRotation, rotatedRawSize.width - 1,
+                                               rotatedRawSize.height - 1);
+        ui::Transform scaleRawToDisplay;
+        const float xScale = static_cast<float>(viewport->deviceWidth) / rotatedRawSize.width;
+        const float yScale = static_cast<float>(viewport->deviceHeight) / rotatedRawSize.height;
+        scaleRawToDisplay.set(xScale, 0.0f, 0.0f, yScale);
+        const auto undoRotateInDisplay =
+                ui::Transform(viewportRotation, viewport->deviceWidth, viewport->deviceHeight)
+                        .inverse();
+        const ui::Transform rawToDisplay = undoRotateInDisplay * (scaleRawToDisplay * rotateInRaw);
+
+        const float displayW = static_cast<float>(
+                isRotated(viewportRotation) ? viewport->deviceHeight : viewport->deviceWidth);
+        const float displayH = static_cast<float>(
+                isRotated(viewportRotation) ? viewport->deviceWidth : viewport->deviceHeight);
+        tf = ShmAffineTransform{
+                .a = rawToDisplay[0][0],
+                .b = rawToDisplay[1][0],
+                .tx = rawToDisplay[2][0],
+                .c = rawToDisplay[0][1],
+                .d = rawToDisplay[1][1],
+                .ty = rawToDisplay[2][1],
+                .min_x = 0.0f,
+                .max_x = std::max(0.0f, displayW - 1.0f),
+                .min_y = 0.0f,
+                .max_y = std::max(0.0f, displayH - 1.0f),
+        };
+        const float orientedScaleX = rawToDisplay.getScaleX();
+        const float orientedScaleY = rawToDisplay.getScaleY();
+        if (orientedScaleX > 0.0f) {
+            xPrecision = 1.0f / orientedScaleX;
+        }
+        if (orientedScaleY > 0.0f) {
+            yPrecision = 1.0f / orientedScaleY;
+        }
+    }
+
+    auto findPointerIndex = [this](int32_t targetId) REQUIRES(mLock) -> int32_t {
+        int32_t idx = 0;
+        for (const auto& [pointerId, state] : mShmActivePointers) {
+            (void)state;
+            if (pointerId == targetId) {
+                return idx;
+            }
+            ++idx;
+        }
+        return -1;
+    };
+
+    std::array<ShmTouchFrameOut, kShmDrainBatchSize> batch{};
+    for (;;) {
+        const size_t nFrames = thp_shm_drain_batch(
+                mShmRingPtr, tf, rust::Slice<ShmTouchFrameOut>(batch.data(), batch.size()));
+        if (nFrames == 0) {
+            break;
+        }
+
+        for (size_t f = 0; f < nFrames; ++f) {
+            const ShmTouchFrameOut& frame = batch[f];
+            const nsecs_t eventTime =
+                    frame.ts_ns > 0 ? static_cast<nsecs_t>(frame.ts_ns) : now;
+            const size_t ptCount = std::min<size_t>(frame.count, frame.points.size());
+
+            bool hasCancel = false;
+            for (size_t p = 0; p < ptCount; ++p) {
+                if (frame.points[p].action == kThpShmActionCancel) {
+                    hasCancel = true;
+                    break;
+                }
+            }
+            if (hasCancel) {
+                if (!mShmActivePointers.empty()) {
+                    emitShmMotionLocked(eventTime, now, AMOTION_EVENT_ACTION_CANCEL,
+                                        /*policyFlags=*/{}, displayId, xPrecision, yPrecision);
+                    mShmActivePointers.clear();
+                    mShmDownTime = 0;
+                }
+                continue;
+            }
+
+            // 1. Process UP transitions first.
+            for (size_t p = 0; p < ptCount; ++p) {
+                const ShmTouchPointOut& pt = frame.points[p];
+                if (pt.action != kThpShmActionUp) {
+                    continue;
+                }
+                const int32_t pointerId = static_cast<int32_t>(pt.slot);
+                auto it = mShmActivePointers.find(pointerId);
+                if (it == mShmActivePointers.end()) {
+                    continue;
+                }
+                it->second.properties = makeShmPointerProperties(pt);
+                it->second.coords = makeShmPointerCoords(pt);
+
+                if (mShmActivePointers.size() == 1) {
+                    emitShmMotionLocked(eventTime, now, AMOTION_EVENT_ACTION_UP,
+                                        /*policyFlags=*/{}, displayId, xPrecision, yPrecision);
+                    mShmActivePointers.erase(it);
+                    mShmDownTime = 0;
+                } else {
+                    const int32_t pointerIdx = findPointerIndex(pointerId);
+                    const int32_t action = AMOTION_EVENT_ACTION_POINTER_UP |
+                            (pointerIdx << AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+                    emitShmMotionLocked(eventTime, now, action, /*policyFlags=*/{}, displayId,
+                                        xPrecision, yPrecision);
+                    mShmActivePointers.erase(it);
+                }
+            }
+
+            // 2. Process MOVE updates for already-active pointers.
+            bool anyMove = false;
+            for (size_t p = 0; p < ptCount; ++p) {
+                const ShmTouchPointOut& pt = frame.points[p];
+                if (pt.action != kThpShmActionMove) {
+                    continue;
+                }
+                const int32_t pointerId = static_cast<int32_t>(pt.slot);
+                auto it = mShmActivePointers.find(pointerId);
+                if (it != mShmActivePointers.end()) {
+                    it->second.properties = makeShmPointerProperties(pt);
+                    it->second.coords = makeShmPointerCoords(pt);
+                    anyMove = true;
+                }
+            }
+
+            // 3. Process DOWN transitions (and unseen MOVE contacts to preserve gesture integrity).
+            for (size_t p = 0; p < ptCount; ++p) {
+                const ShmTouchPointOut& pt = frame.points[p];
+                if (pt.action != kThpShmActionDown && pt.action != kThpShmActionMove) {
+                    continue;
+                }
+                const int32_t pointerId = static_cast<int32_t>(pt.slot);
+                if (mShmActivePointers.find(pointerId) != mShmActivePointers.end()) {
+                    continue;
+                }
+                mShmActivePointers.emplace(pointerId,
+                                           ShmPointerState{
+                                                   .properties = makeShmPointerProperties(pt),
+                                                   .coords = makeShmPointerCoords(pt),
+                                           });
+                if (mShmActivePointers.size() == 1) {
+                    mShmDownTime = eventTime;
+                    emitShmMotionLocked(eventTime, now, AMOTION_EVENT_ACTION_DOWN,
+                                        PolicyFlag::WAKE, displayId, xPrecision, yPrecision);
+                } else {
+                    const int32_t pointerIdx = findPointerIndex(pointerId);
+                    const int32_t action = AMOTION_EVENT_ACTION_POINTER_DOWN |
+                            (pointerIdx << AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+                    emitShmMotionLocked(eventTime, now, action, /*policyFlags=*/{}, displayId,
+                                        xPrecision, yPrecision);
+                }
+            }
+
+            // 4. Emit batched MOVE for all active pointers if any moved.
+            if (anyMove && !mShmActivePointers.empty()) {
+                emitShmMotionLocked(eventTime, now, AMOTION_EVENT_ACTION_MOVE, /*policyFlags=*/{},
+                                    displayId, xPrecision, yPrecision);
+            }
+        }
+
+        if (nFrames < batch.size()) {
+            break;
+        }
+    }
+}
+#endif
 
 } // namespace android

@@ -158,6 +158,7 @@ cc_defaults {
         android: {
             shared_libs: [
                 "libgui",
+                "vendor.yasvara.touch-V1-ndk",
             ],
         },
     },

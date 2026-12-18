@@ -18,6 +18,10 @@
 
 #include <android-base/thread_annotations.h>
 #include <android/gui/WindowInfosUpdate.h>
+#if defined(__ANDROID__)
+#include <aidl/vendor/yasvara/touch/ITouchShm.h>
+#include <android/binder_auto_utils.h>
+#endif
 #include <gui/WindowInfosListener.h>
 #include <input/DisplayTopologyGraph.h>
 #include <input/Input.h>
@@ -29,6 +33,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -323,6 +328,48 @@ private:
     sp<ReaderWindowListener> mWindowListener;
 
     std::shared_ptr<InputReaderTracer> mTracer;
+
+#if defined(__ANDROID__)
+    struct ShmPointerState {
+        PointerProperties properties;
+        PointerCoords coords;
+    };
+
+    struct ShmDeathCookie {
+        std::mutex mutex;
+        InputReader* reader GUARDED_BY(mutex) = nullptr;
+    };
+
+    static void onShmBinderDied(void* cookie);
+    static void onShmBinderUnlinked(void* cookie);
+    void maybeAttachShmLocked(nsecs_t now) REQUIRES(mLock);
+    void detachShmLocked(bool binderDied) REQUIRES(mLock);
+    void handleShmDisconnectLocked(nsecs_t now, bool binderDied) REQUIRES(mLock);
+    void drainShmEventsLocked(nsecs_t now) REQUIRES(mLock);
+    void emitShmMotionLocked(nsecs_t eventTime, nsecs_t readTime, int32_t action,
+                             ftl::Flags<PolicyFlag> policyFlags, ui::LogicalDisplayId displayId,
+                             float xPrecision, float yPrecision) REQUIRES(mLock);
+
+    std::atomic<bool> mShmActive{false};
+    std::atomic<bool> mShmBinderDied{false};
+    std::shared_ptr<aidl::vendor::yasvara::touch::ITouchShm> mShmService GUARDED_BY(mLock);
+    ndk::SpAIBinder mShmClientToken GUARDED_BY(mLock);
+    ndk::ScopedAIBinder_DeathRecipient mShmDeathRecipient GUARDED_BY(mLock);
+    std::shared_ptr<ShmDeathCookie> mShmDeathCookie GUARDED_BY(mLock);
+    void* mShmDeathRawCookie GUARDED_BY(mLock) = nullptr;
+    ndk::ScopedFileDescriptor mShmRingMemfd GUARDED_BY(mLock);
+    ndk::ScopedFileDescriptor mShmNotifyEventfd GUARDED_BY(mLock);
+    uint8_t* mShmRingPtr GUARDED_BY(mLock) = nullptr;
+    size_t mShmRingSizeBytes GUARDED_BY(mLock) = 0;
+    int32_t mShmMaxX GUARDED_BY(mLock) = 0;
+    int32_t mShmMaxY GUARDED_BY(mLock) = 0;
+    nsecs_t mShmNextAttachAttemptTime GUARDED_BY(mLock) = 0;
+    nsecs_t mShmAttachBackoffNs GUARDED_BY(mLock) = 250'000'000LL;
+    DeviceId mShmTouchDeviceId GUARDED_BY(mLock) = 1;
+    std::vector<RawDeviceId> mShmSuppressedEventHubIds GUARDED_BY(mLock);
+    std::map<int32_t, ShmPointerState> mShmActivePointers GUARDED_BY(mLock);
+    nsecs_t mShmDownTime GUARDED_BY(mLock) = 0;
+#endif
 };
 
 } // namespace android

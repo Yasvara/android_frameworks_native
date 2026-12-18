@@ -48,6 +48,7 @@ rust_defaults {
         "liblog_rust",
         "liblogger",
         "libnix",
+        "libthp_shm_ring",
     ],
     host_supported: true,
 }

@@ -21,6 +21,7 @@
 
 #include <input/Input.h>
 #include <input/PrintTools.h>
+#include <atomic>
 
 namespace android {
 
@@ -30,6 +31,8 @@ using std::chrono_literals::operator""ns;
 namespace {
 
 constexpr nanoseconds DEFAULT_USAGE_SESSION_TIMEOUT = std::chrono::minutes(2);
+constexpr nsecs_t TOUCHSCREEN_MOVE_METRICS_THROTTLE_NS = 1'000'000'000LL;
+std::atomic<nsecs_t> gLastTouchscreenMoveMetricsTime{0};
 
 /**
  * Log debug messages about metrics events logged to statsd.
@@ -157,6 +160,17 @@ void InputDeviceMetricsCollector::notifyKey(const NotifyKeyArgs& args) {
 }
 
 void InputDeviceMetricsCollector::notifyMotion(const NotifyMotionArgs& args) {
+    if (isFromSource(args.source, AINPUT_SOURCE_TOUCHSCREEN) &&
+        MotionEvent::getActionMasked(args.action) == AMOTION_EVENT_ACTION_MOVE) {
+        const nsecs_t lastTime = gLastTouchscreenMoveMetricsTime.load(std::memory_order_relaxed);
+        if (args.eventTime >= lastTime &&
+            (args.eventTime - lastTime) < TOUCHSCREEN_MOVE_METRICS_THROTTLE_NS) {
+            mNextListener.notifyMotion(args);
+            return;
+        }
+        gLastTouchscreenMoveMetricsTime.store(args.eventTime, std::memory_order_relaxed);
+    }
+
     {
         std::scoped_lock lock(mLock);
         reportCompletedSessions();

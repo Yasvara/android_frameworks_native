@@ -108,6 +108,11 @@ cc_defaults {
         "libinputreader_headers",
     ],
     target: {
+        android: {
+            shared_libs: [
+                "vendor.yasvara.touch-V1-ndk",
+            ],
+        },
         host: {
             static_libs: [
                 "libbinder",

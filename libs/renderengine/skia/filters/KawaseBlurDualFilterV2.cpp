@@ -391,10 +391,13 @@ void KawaseBlurDualFilterV2::ensureStockPreallocatedLocked(SkiaGpuContext* conte
     displaySizeRef = ui::Size(side, side);
     const bool hadExisting = (texturesRef[0] != nullptr || mUnprotectedAuxTexture != nullptr);
     if (!isProtected && hadExisting) {
+        // Submit pending Skia work without stalling the CPU; mVkBlur->invalidateSlotCache()
+        // calls vkDeviceWaitIdle() when active, draining both Skia and direct-Vulkan work
+        // in a single sync (AutoBackendTexture::LocalRef defers Skia-owned destruction).
         if (context->getBackend_onlyUseForCriticalWorkarounds() ==
             RenderEngine::SkiaBackend::Ganesh) {
             if (auto gr = context->grDirectContext()) {
-                gr->flushAndSubmit(GrSyncCpu::kYes);
+                gr->flushAndSubmit(GrSyncCpu::kNo);
             }
         }
         if (mVkBlur) {
@@ -436,10 +439,13 @@ void KawaseBlurDualFilterV2::ensureKacaPreallocatedLocked(SkiaGpuContext* contex
     const bool hadExisting =
             (texturesRef[0] != nullptr || mKacaUnprotectedAuxTexture != nullptr);
     if (!isProtected && hadExisting) {
+        // Submit pending Skia work without stalling the CPU; mVkBlur->invalidateSlotCache()
+        // calls vkDeviceWaitIdle() when active, draining both Skia and direct-Vulkan work
+        // in a single sync (AutoBackendTexture::LocalRef defers Skia-owned destruction).
         if (context->getBackend_onlyUseForCriticalWorkarounds() ==
             RenderEngine::SkiaBackend::Ganesh) {
             if (auto gr = context->grDirectContext()) {
-                gr->flushAndSubmit(GrSyncCpu::kYes);
+                gr->flushAndSubmit(GrSyncCpu::kNo);
             }
         }
         if (mVkBlur) {

@@ -1263,7 +1263,7 @@ bool Scheduler::canAnySelectorSwitch() const {
             return true;
         }
     }
-    return true;
+    return false;
 }
 
 void Scheduler::chooseRefreshRateForContent(

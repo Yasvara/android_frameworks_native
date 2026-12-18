@@ -86,7 +86,7 @@ static constexpr size_t OBFUSCATED_LENGTH = 8;
 static constexpr int32_t FF_STRONG_MAGNITUDE_CHANNEL_IDX = 0;
 static constexpr int32_t FF_WEAK_MAGNITUDE_CHANNEL_IDX = 1;
 
-static constexpr size_t EVENT_BUFFER_SIZE = 256;
+static constexpr size_t EVENT_BUFFER_SIZE = 1024;
 
 // Logs if the difference between the event timestamp and the read time is
 // greater than this threshold.
@@ -1098,12 +1098,69 @@ EventHub::~EventHub(void) {
         mTracer->deregisterIncrementalStateClearedCallback(this);
     }
 
+    {
+        std::scoped_lock _l(mLock);
+        if (mShmEventFd >= 0) {
+            unregisterFdFromEpoll(mShmEventFd);
+            mShmEventFd = -1;
+        }
+    }
+
     closeAllDevicesLocked();
 
     ::close(mEpollFd);
     ::close(mINotifyFd);
     ::close(mWakeReadPipeFd);
     ::close(mWakeWritePipeFd);
+}
+
+status_t EventHub::registerShmEventFd(int eventFd) {
+    if (eventFd < 0) {
+        return BAD_VALUE;
+    }
+
+    std::scoped_lock _l(mLock);
+    if (mShmEventFd >= 0) {
+        unregisterFdFromEpoll(mShmEventFd);
+        mShmEventFd = -1;
+    }
+
+    const int flags = fcntl(eventFd, F_GETFL, 0);
+    if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
+        if (fcntl(eventFd, F_SETFL, flags | O_NONBLOCK) != 0) {
+            LOG(WARNING) << "Could not make SHM eventfd " << eventFd
+                         << " non-blocking, errno=" << errno;
+        }
+    }
+
+    const status_t result = registerFdForEpoll(eventFd);
+    if (result != OK) {
+        LOG(ERROR) << "Could not add SHM eventfd " << eventFd << " to epoll instance.";
+        return result;
+    }
+
+    mShmEventFd = eventFd;
+    mShmReady.store(false, std::memory_order_release);
+    mShmError.store(false, std::memory_order_release);
+    return OK;
+}
+
+void EventHub::unregisterShmEventFd(int eventFd) {
+    std::scoped_lock _l(mLock);
+    if (mShmEventFd >= 0 && (eventFd < 0 || mShmEventFd == eventFd)) {
+        unregisterFdFromEpoll(mShmEventFd);
+        mShmEventFd = -1;
+        mShmReady.store(false, std::memory_order_release);
+        mShmError.store(false, std::memory_order_release);
+    }
+}
+
+bool EventHub::consumeShmReadyFlag() {
+    return mShmReady.exchange(false, std::memory_order_acq_rel);
+}
+
+bool EventHub::consumeShmErrorFlag() {
+    return mShmError.exchange(false, std::memory_order_acq_rel);
 }
 
 /**
@@ -2180,6 +2237,35 @@ std::vector<RawEvent> EventHub::getEvents(int timeoutMillis) {
                     LOG(WARNING) << std::format("Received unexpected epoll event 0x{:08x}",
                                                 eventItem.events)
                                  << " for wake read pipe.";
+                }
+                continue;
+            }
+
+            if (mShmEventFd >= 0 && eventItem.data.fd == mShmEventFd) {
+                if (eventItem.events & (EPOLLHUP | EPOLLERR)) {
+                    LOG(WARNING) << std::format(
+                            "SHM eventfd {} error/hangup (events=0x{:08x}); unregistering.",
+                            mShmEventFd, eventItem.events);
+                    unregisterFdFromEpoll(mShmEventFd);
+                    mShmEventFd = -1;
+                    mShmError.store(true, std::memory_order_release);
+                    awoken = true;
+                } else if (eventItem.events & EPOLLIN) {
+                    uint64_t val = 0;
+                    ssize_t nRead;
+                    do {
+                        nRead = read(mShmEventFd, &val, sizeof(val));
+                    } while (nRead == -1 && errno == EINTR);
+                    if (nRead == -1 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                        LOG(WARNING) << "Failed to drain SHM eventfd " << mShmEventFd
+                                     << " (errno=" << errno << ")";
+                    }
+                    mShmReady.store(true, std::memory_order_release);
+                    awoken = true;
+                } else {
+                    LOG(WARNING) << std::format("Received unexpected epoll event 0x{:08x}",
+                                                eventItem.events)
+                                 << " for SHM eventfd.";
                 }
                 continue;
             }

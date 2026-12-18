@@ -148,10 +148,10 @@ constexpr nsecs_t NANOS_PER_MS = 1000000;
 
 // Latency added during resampling.  A few milliseconds doesn't hurt much but
 // reduces the impact of mispredicted touch positions.
-const std::chrono::duration RESAMPLE_LATENCY = 2000us;
+const std::chrono::duration RESAMPLE_LATENCY = 4ms;
 
 // Minimum time difference between consecutive samples before attempting to resample.
-const nsecs_t RESAMPLE_MIN_DELTA = 500 * 1000;
+const nsecs_t RESAMPLE_MIN_DELTA = 1 * NANOS_PER_MS;
 
 // Maximum time difference between consecutive samples before attempting to resample
 // by extrapolation.
@@ -159,7 +159,7 @@ const nsecs_t RESAMPLE_MAX_DELTA = 20 * NANOS_PER_MS;
 
 // Maximum time to predict forward from the last known state, to avoid predicting too
 // far into the future.  This time is further bounded by 50% of the last time delta.
-const nsecs_t RESAMPLE_MAX_PREDICTION = 4 * NANOS_PER_MS;
+const nsecs_t RESAMPLE_MAX_PREDICTION = 6 * NANOS_PER_MS;
 
 /**
  * System property for enabling / disabling touch resampling.

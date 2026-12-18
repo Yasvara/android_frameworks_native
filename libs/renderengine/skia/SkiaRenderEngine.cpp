@@ -86,6 +86,9 @@
 #include <deque>
 #include <memory>
 #include <numeric>
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 
 #include <renderengine/ColorSpaces.h>
 #include "Cache.h"
@@ -391,49 +394,69 @@ inline uint32_t canonicalFloatBits(float v) {
 
 inline uint32_t hashMat4Fast(const mat4& m) {
     uint32_t h = 2166136261u;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    for (int col = 0; col < 4; ++col) {
+        const uint64_t w0 = static_cast<uint64_t>(canonicalFloatBits(m[col][0])) |
+                            (static_cast<uint64_t>(canonicalFloatBits(m[col][1])) << 32);
+        const uint64_t w1 = static_cast<uint64_t>(canonicalFloatBits(m[col][2])) |
+                            (static_cast<uint64_t>(canonicalFloatBits(m[col][3])) << 32);
+        h = __crc32cd(h, w0);
+        h = __crc32cd(h, w1);
+    }
+#else
     for (int col = 0; col < 4; ++col) {
         for (int row = 0; row < 4; ++row) {
             h = (h ^ canonicalFloatBits(m[col][row])) * 16777619u;
         }
     }
+#endif
     return h;
 }
 
 inline uint32_t hashKacaConfigAndDisplay(const DisplaySettings& display) {
     const YasKacaConfig cfg = BlurFilter::getLiveKacaConfig();
     uint32_t h = 2166136261u;
-    auto mix = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    auto mix = [&](uint32_t v) { h = __crc32cw(h, v); };
+    auto mix2 = [&](uint32_t lo, uint32_t hi) {
+        h = __crc32cd(h, static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
+    };
     auto mixFloat = [&](float v) { mix(canonicalFloatBits(v)); };
-    mix(cfg.backdrop_archetype);
-    mix(cfg.surface_archetype);
-    mix(cfg.flags);
-    mix(cfg.gpu_tier);
-    mix(static_cast<uint32_t>(display.physicalDisplay.left));
-    mix(static_cast<uint32_t>(display.physicalDisplay.top));
-    mix(static_cast<uint32_t>(display.physicalDisplay.width()));
-    mix(static_cast<uint32_t>(display.physicalDisplay.height()));
-    mix(static_cast<uint32_t>(display.clip.left));
-    mix(static_cast<uint32_t>(display.clip.top));
-    mix(static_cast<uint32_t>(display.clip.right));
-    mix(static_cast<uint32_t>(display.clip.bottom));
-    mix(display.orientation);
-    mix(hashMat4Fast(display.colorTransform));
-    mix(display.deviceHandlesColorTransform ? 1u : 0u);
-    mix(static_cast<uint32_t>(display.dimmingStage));
-    mix(static_cast<uint32_t>(display.tonemapStrategy));
-    mix(static_cast<uint32_t>(display.renderIntent));
-    mixFloat(display.targetHdrSdrRatio);
-    mixFloat(display.currentLuminanceNits);
+    auto mixFloat2 = [&](float lo, float hi) {
+        mix2(canonicalFloatBits(lo), canonicalFloatBits(hi));
+    };
+#else
+    auto mix = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
+    auto mix2 = [&](uint32_t lo, uint32_t hi) {
+        mix(lo);
+        mix(hi);
+    };
+    auto mixFloat = [&](float v) { mix(canonicalFloatBits(v)); };
+    auto mixFloat2 = [&](float lo, float hi) {
+        mixFloat(lo);
+        mixFloat(hi);
+    };
+#endif
+    mix2(cfg.backdrop_archetype, cfg.surface_archetype);
+    mix2(cfg.flags, cfg.gpu_tier);
+    mix2(static_cast<uint32_t>(display.physicalDisplay.left),
+         static_cast<uint32_t>(display.physicalDisplay.top));
+    mix2(static_cast<uint32_t>(display.physicalDisplay.width()),
+         static_cast<uint32_t>(display.physicalDisplay.height()));
+    mix2(static_cast<uint32_t>(display.clip.left), static_cast<uint32_t>(display.clip.top));
+    mix2(static_cast<uint32_t>(display.clip.right), static_cast<uint32_t>(display.clip.bottom));
+    mix2(display.orientation, hashMat4Fast(display.colorTransform));
+    mix2(display.deviceHandlesColorTransform ? 1u : 0u,
+         static_cast<uint32_t>(display.dimmingStage));
+    mix2(static_cast<uint32_t>(display.tonemapStrategy),
+         static_cast<uint32_t>(display.renderIntent));
+    mixFloat2(display.targetHdrSdrRatio, display.currentLuminanceNits);
     mixFloat(display.maxLuminance);
     if (cfg.backdrop_archetype == YAS_KACA_CUSTOM || cfg.surface_archetype == YAS_KACA_CUSTOM) {
-        mixFloat(cfg.custom_radius_scale);
-        mixFloat(cfg.custom_vibrancy);
-        mixFloat(cfg.custom_dispersion);
-        mixFloat(cfg.custom_rim_intensity);
-        mixFloat(cfg.custom_luma_ceiling);
-        mixFloat(cfg.custom_tint_alpha);
-        mixFloat(cfg.custom_squircle_n);
-        mixFloat(cfg.custom_bevel_scale);
+        mixFloat2(cfg.custom_radius_scale, cfg.custom_vibrancy);
+        mixFloat2(cfg.custom_dispersion, cfg.custom_rim_intensity);
+        mixFloat2(cfg.custom_luma_ceiling, cfg.custom_tint_alpha);
+        mixFloat2(cfg.custom_squircle_n, cfg.custom_bevel_scale);
     }
     return h;
 }
@@ -843,6 +866,41 @@ void SkiaRenderEngine::cleanupPostRender() {
             teardownProtectedContext();
         }
     }
+}
+
+void SkiaRenderEngine::purgeUnlockedResources() {
+    SFTRACE_CALL();
+    std::lock_guard<std::mutex> lock(mRenderingMutex);
+    mTextureCleanupMgr.cleanup();
+
+    if (mCachedBackdropBlurImage != nullptr) {
+        mCachedBackdropBlurImage.reset();
+        yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
+    }
+    mPersistentBlurCache.clear();
+
+    const bool originalProtectedState = mInProtectedContext;
+    if (mContext) {
+        if (mInProtectedContext) {
+            useProtectedContext(false);
+        }
+        if (!mInProtectedContext) {
+            mContext->purgeUnlockedResources();
+        }
+    }
+    if (mProtectedContext && !isProtectedContextInTeardown()) {
+        if (!mInProtectedContext) {
+            useProtectedContext(true);
+        }
+        if (mInProtectedContext) {
+            mProtectedContext->purgeUnlockedResources();
+        }
+    }
+    if (mInProtectedContext != originalProtectedState) {
+        useProtectedContext(originalProtectedState);
+    }
+
+    SkGraphics::PurgeAllCaches();
 }
 
 sk_sp<SkShader> SkiaRenderEngine::createRuntimeEffectShader(

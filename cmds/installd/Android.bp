@@ -58,10 +58,14 @@ cc_defaults {
         "libziparchive",
         "server_configurable_flags",
     ],
+    header_libs: [
+        "libinstalld_rs_headers",
+    ],
     static_libs: [
         "installd_flags_c_lib",
         "libasync_safe",
         "libext2_uuid",
+        "libinstalld_rs",
     ],
     export_shared_lib_headers: [
         "libbinder",

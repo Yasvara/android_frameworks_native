@@ -280,6 +280,10 @@ public:
     // being drawn, then the implementation is free to silently ignore this call.
     virtual void cleanupPostRender() = 0;
 
+    // Purges unlocked GPU and CPU cached resources (for example, when all displays
+    // are powered off) to reclaim purgeable scratch and glyph caches while idle.
+    virtual void purgeUnlockedResources() {}
+
     // Returns the priority this context was actually created with. Note: this
     // may not be the same as specified at context creation time, due to
     // implementation limits on the number of contexts that can be created at a

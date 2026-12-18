@@ -75,7 +75,7 @@ size_t LayerState::getHash() const {
             field->getField() == LayerStateField::SourceCrop) {
             continue;
         }
-        android::hashCombineSingleHashed(hash, field->getHash());
+        plannerHashCombine(hash, field->getHash());
     }
 
     return hash;
@@ -180,9 +180,9 @@ NonBufferHash getNonBufferHash(const std::vector<const LayerState*>& layers) {
     size_t hash = 0;
     for (const auto layer : layers) {
         if (layer->isMoving() || layer->isNewTopLayer()) {
-            android::hashCombineSingleHashed(hash, static_cast<size_t>(layer->getId()));
+            plannerHashCombine(hash, static_cast<size_t>(layer->getId()));
         } else {
-            android::hashCombineSingleHashed(hash, layer->getHash());
+            plannerHashCombine(hash, layer->getHash());
         }
     }
 

@@ -14,11 +14,17 @@
  * limitations under the License.
  */
 
+#include <atomic>
 #include <utility>
 
 #include "InteractionReporter.h"
 
 namespace android {
+
+namespace {
+constexpr nsecs_t TOUCHSCREEN_MOVE_INTERACTION_THROTTLE_NS = 1'000'000'000LL;
+std::atomic<nsecs_t> gLastTouchscreenMoveInteractionTime{0};
+} // namespace
 
 InteractionReporter::InteractionReporter(InputListenerInterface& nextListener)
       : mNextListener(nextListener) {
@@ -53,6 +59,18 @@ void InteractionReporter::notifyKey(const NotifyKeyArgs& args) {
 }
 
 void InteractionReporter::notifyMotion(const NotifyMotionArgs& args) {
+    if (isFromSource(args.source, AINPUT_SOURCE_TOUCHSCREEN) &&
+        MotionEvent::getActionMasked(args.action) == AMOTION_EVENT_ACTION_MOVE) {
+        const nsecs_t lastTime =
+                gLastTouchscreenMoveInteractionTime.load(std::memory_order_relaxed);
+        if (args.eventTime >= lastTime &&
+            (args.eventTime - lastTime) < TOUCHSCREEN_MOVE_INTERACTION_THROTTLE_NS) {
+            mNextListener.notifyMotion(args);
+            return;
+        }
+        gLastTouchscreenMoveInteractionTime.store(args.eventTime, std::memory_order_relaxed);
+    }
+
     std::chrono::milliseconds interactionTime =
             std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::nanoseconds(args.eventTime));

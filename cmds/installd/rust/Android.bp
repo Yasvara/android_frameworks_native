@@ -1,0 +1,28 @@
+// Copyright (C) 2026 Yasvara OS
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["frameworks_native_license"],
+}
+
+cc_library_headers {
+    name: "libinstalld_rs_headers",
+    export_include_dirs: ["include"],
+}
+
+rust_ffi_static {
+    name: "libinstalld_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "installd_rs",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    vendor_available: false,
+}
+
+rust_test_host {
+    name: "libinstalld_rs_test",
+    crate_name: "installd_rs",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    test_suites: ["general-tests"],
+}

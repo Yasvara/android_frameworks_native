@@ -1019,8 +1019,32 @@ void InputDispatcher::dispatchOnce() {
 
         // Run a dispatch loop if there are no pending commands.
         // The dispatch loop might enqueue commands to run afterwards.
+        // Drain up to 64 consecutive ACTION_MOVE entries per lock acquisition so
+        // ANR/latency bookkeeping runs once per burst instead of once per sample.
         if (!haveCommandsLocked()) {
-            dispatchOnceInnerLocked(/*byref*/ nextWakeupTime);
+            constexpr size_t kMaxConsecutiveMoveDrain = 64;
+            size_t drainedMoves = 0;
+            do {
+                const EventEntry* prevFront =
+                        mInboundQueue.empty() ? nullptr : mInboundQueue.front().get();
+                dispatchOnceInnerLocked(/*byref*/ nextWakeupTime);
+                if (haveCommandsLocked() || mInboundQueue.empty()) {
+                    break;
+                }
+                if (mInboundQueue.front().get() == prevFront) {
+                    // Front entry could not be dispatched yet; avoid spinning.
+                    break;
+                }
+                const EventEntry& nextEntry = *mInboundQueue.front();
+                if (nextEntry.type != EventEntry::Type::MOTION) {
+                    break;
+                }
+                const auto& nextMotion = static_cast<const MotionEntry&>(nextEntry);
+                if (MotionEvent::getActionMasked(nextMotion.action) != AMOTION_EVENT_ACTION_MOVE) {
+                    break;
+                }
+                ++drainedMoves;
+            } while (drainedMoves < kMaxConsecutiveMoveDrain);
         }
 
         // Run all pending commands if there are any.
@@ -1564,6 +1588,16 @@ bool InputDispatcher::enqueueInboundEventLocked(std::unique_ptr<EventEntry> newE
                     std::static_pointer_cast<const MotionEntry>(mInboundQueue.back()));
             if (shouldPruneInboundQueueLocked(motionEntry)) {
                 mNextUnblockedEvent = mInboundQueue.back();
+                needWake = true;
+            }
+
+            const bool isTouchscreenMove =
+                    isFromSource(motionEntry.source, AINPUT_SOURCE_TOUCHSCREEN) &&
+                    MotionEvent::getActionMasked(motionEntry.action) == AMOTION_EVENT_ACTION_MOVE;
+            if (!isTouchscreenMove) {
+                // Zero-delay wake for urgent edges (DOWN, POINTER_DOWN, UP, POINTER_UP, CANCEL)
+                // and non-touchscreen motion events; consecutive touchscreen ACTION_MOVE events
+                // when mInboundQueue already has entries avoid redundant eventfd wakes.
                 needWake = true;
             }
 
@@ -5091,8 +5125,19 @@ void InputDispatcher::notifyMotion(const NotifyMotionArgs& args) {
     ftl::Flags<PolicyFlag> policyFlags = args.policyFlags;
     policyFlags |= PolicyFlag::TRUSTED;
 
+    const bool isPureTouchscreenMove =
+            isFromSource(args.source, AINPUT_SOURCE_TOUCHSCREEN) &&
+            MotionEvent::getActionMasked(args.action) == AMOTION_EVENT_ACTION_MOVE &&
+            !policyFlags.test(PolicyFlag::WAKE);
     bool shouldIntercept =
             shouldAllowPolicyToInterceptMotion(args.displayId, /*byref*/ policyFlags);
+    if (shouldIntercept && isPureTouchscreenMove) {
+        std::scoped_lock _l(mLock);
+        if (mTouchStates.hasTouchingOrHoveringPointers(args.displayId, args.deviceId)) {
+            shouldIntercept = false;
+            policyFlags |= PolicyFlag::PASS_TO_USER;
+        }
+    }
     uint32_t rawPolicyFlags = policyFlags.get();
     if (shouldIntercept) {
         android::base::Timer t;
