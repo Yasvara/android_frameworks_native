@@ -130,6 +130,8 @@ private:
 
     // Layers that mirror a layer stack.
     std::vector<uint32_t /*layerId*/> mLayersMirroringLayerStack;
+    // Layers that mirror a display ID.
+    std::vector<uint32_t /*layerId*/> mLayersWithDisplayMirror;
 
     // Aggregation of changes since last commit.
     ftl::Flags<RequestedLayerState::Changes> mGlobalChanges;

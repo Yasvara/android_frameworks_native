@@ -398,22 +398,13 @@ bool shouldTraceForDataSource(const FrameTimelineDataSource::TraceContext& ctx, 
 }
 
 nsecs_t calculateDisplayPresentJitter(nsecs_t presentDelay, Fps refreshRate) {
-    if (refreshRate.getPeriodNsecs() > 0) {
-        return std::abs(presentDelay) % refreshRate.getPeriodNsecs();
-    }
-    return 0;
+    return sf_rs_calc_display_present_jitter(presentDelay, refreshRate.getPeriodNsecs());
 }
 
 bool delayMatchVsyncCadence(nsecs_t presentDelay, Fps refreshRate, nsecs_t presentThreshold) {
-    // For very high present delays, vsync cadence doesn't matter much. Just mark it as on cadence
-    // to avoid prediction errors.
-    if (presentDelay > impl::FrameTimeline::kThresholdFpsForAnimation.getPeriodNsecs()) {
-        return true;
-    }
-
-    const nsecs_t deltaToVsync = calculateDisplayPresentJitter(presentDelay, refreshRate);
-    return deltaToVsync < presentThreshold ||
-            deltaToVsync >= refreshRate.getPeriodNsecs() - presentThreshold;
+    return sf_rs_delay_match_vsync_cadence(
+            presentDelay, refreshRate.getPeriodNsecs(), presentThreshold,
+            impl::FrameTimeline::kThresholdFpsForAnimation.getPeriodNsecs());
 }
 
 // Formula explained in go/refined-jank-metric
@@ -1553,38 +1544,22 @@ namespace impl {
 int64_t TokenManager::generateTokenForPredictions(TimelineItem&& predictions) {
     SFTRACE_CALL();
     std::scoped_lock lock(mMutex);
-    const int64_t assignedToken = mCurrentToken++;
-    if (assignedToken < static_cast<int64_t>(kMaxTokens)) {
-        // Append to the back until max capacity is reached.
-        mPredictions.push_back({assignedToken, predictions});
-    } else {
-        // Overwrite the oldest entry.
-        size_t insertIndex = static_cast<size_t>(assignedToken) % kMaxTokens;
-        mPredictions[insertIndex] = {assignedToken, predictions};
-    }
-
-    return assignedToken;
+    const SfTimelineItemPod pod{
+            .start_time = predictions.startTime,
+            .end_time = predictions.endTime,
+            .present_time = predictions.presentTime,
+            .desired_present_time = predictions.desiredPresentTime,
+    };
+    return sf_rs_token_ring_generate(mRing, pod);
 }
 
 std::optional<TimelineItem> TokenManager::getPredictionsForToken(int64_t token) const {
     std::scoped_lock lock(mMutex);
-    // Start searching from the most recent tokens.
-    // mCurrentToken is the next token to be assigned. If mCurrentToken is 0,
-    // it means no tokens have been assigned yet, so we return early.
-    if (mCurrentToken == 0) {
+    SfTimelineItemPod pod{};
+    if (!sf_rs_token_ring_get(mRing, token, &pod)) {
         return {};
     }
-
-    const size_t startIndex = (static_cast<size_t>(mCurrentToken) - 1) % kMaxTokens;
-    const size_t numElements = std::min(static_cast<size_t>(mCurrentToken), kMaxTokens);
-    for (size_t i = 0; i < numElements; ++i) {
-        const size_t index = (startIndex + (kMaxTokens - i)) % kMaxTokens;
-        const auto& [assignedToken, predictions] = mPredictions[index];
-        if (assignedToken == token) {
-            return predictions;
-        }
-    }
-    return {};
+    return TimelineItem(pod.start_time, pod.end_time, pod.present_time, pod.desired_present_time);
 }
 
 FrameTimeline::FrameTimeline(std::shared_ptr<TimeStats> timeStats, gui::Pid surfaceFlingerPid,
@@ -2455,7 +2430,8 @@ void FrameTimeline::flushPendingPresentFences() {
     // Present fences are expected to be signaled in order. Mark all the previous
     // pending fences as errors.
     for (size_t i = 0; i < firstSignaledFence.value(); i++) {
-        const auto& pendingPresentFence = *mPendingPresentFences.begin();
+        auto pendingPresentFence = std::move(mPendingPresentFences.front());
+        mPendingPresentFences.pop_front();
         const nsecs_t signalTime = Fence::SIGNAL_TIME_INVALID;
         auto& displayFrame = pendingPresentFence.second;
         displayFrame->onPresent(signalTime, mPreviousPredictionPresentTime,
@@ -2464,11 +2440,10 @@ void FrameTimeline::flushPendingPresentFences() {
                 displayFrame->trace(mSurfaceFlingerPid, mUseBootTimeClock,
                                     mPreviousPredictionPresentTime, mFilterFramesBeforeTraceStarts);
         mPreviousActualPresentTime = displayFrame->getActuals().presentTime;
-        mPendingPresentFences.erase(mPendingPresentFences.begin());
     }
 
-    for (size_t i = 0; i < mPendingPresentFences.size(); i++) {
-        const auto& pendingPresentFence = mPendingPresentFences[i];
+    while (!mPendingPresentFences.empty()) {
+        const auto& pendingPresentFence = mPendingPresentFences.front();
         nsecs_t signalTime = Fence::SIGNAL_TIME_INVALID;
         if (pendingPresentFence.first && pendingPresentFence.first->isValid()) {
             signalTime = pendingPresentFence.first->getSignalTime();
@@ -2477,7 +2452,8 @@ void FrameTimeline::flushPendingPresentFences() {
             }
         }
 
-        auto& displayFrame = pendingPresentFence.second;
+        auto displayFrame = std::move(mPendingPresentFences.front().second);
+        mPendingPresentFences.pop_front();
         displayFrame->onPresent(signalTime, mPreviousPredictionPresentTime,
                                 mPreviousActualPresentTime);
 
@@ -2485,9 +2461,6 @@ void FrameTimeline::flushPendingPresentFences() {
                 displayFrame->trace(mSurfaceFlingerPid, mUseBootTimeClock,
                                     mPreviousPredictionPresentTime, mFilterFramesBeforeTraceStarts);
         mPreviousActualPresentTime = displayFrame->getActuals().presentTime;
-
-        mPendingPresentFences.erase(mPendingPresentFences.begin() + static_cast<int>(i));
-        --i;
     }
 }
 

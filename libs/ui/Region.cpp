@@ -27,6 +27,9 @@
 #include <ui/Rect.h>
 #include <ui/Region.h>
 #include <ui/RegionHelper.h>
+#ifdef YASVARA_UI_RUST_CORE
+#include <yasvara_ui_core.h>
+#endif
 
 // ----------------------------------------------------------------------------
 
@@ -249,6 +252,10 @@ bool Region::contains(const Point& point) const {
 }
 
 bool Region::contains(int x, int y) const {
+#ifdef YASVARA_UI_RUST_CORE
+    return yasvara_ui_region_contains_point(reinterpret_cast<const UiRect*>(begin()),
+                                            static_cast<size_t>(end() - begin()), x, y);
+#else
     const_iterator cur = begin();
     const_iterator const tail = end();
     while (cur != tail) {
@@ -258,6 +265,7 @@ bool Region::contains(int x, int y) const {
         cur++;
     }
     return false;
+#endif
 }
 
 void Region::clear()
@@ -659,6 +667,42 @@ void Region::boolean_operation(uint32_t op, Region& dst,
     size_t rhs_count;
     Rect const * const rhs_rects = rhs.getArray(&rhs_count);
 
+#ifdef YASVARA_UI_RUST_CORE
+    if (dx == 0 && dy == 0) {
+        UiRect stack_buf[64];
+        UiRect bounds{};
+        size_t needed = yasvara_ui_region_boolean_op(
+                op, reinterpret_cast<const UiRect*>(lhs_rects), lhs_count,
+                reinterpret_cast<const UiRect*>(rhs_rects), rhs_count, stack_buf, 64, &bounds);
+        dst.mStorage.clear();
+        if (needed == 0) {
+            dst.mStorage.push_back(Rect::EMPTY_RECT);
+        } else if (needed == 1) {
+            dst.mStorage.push_back(Rect(bounds.left, bounds.top, bounds.right, bounds.bottom));
+        } else if (needed <= 64) {
+            dst.mStorage.reserve(needed + 1);
+            for (size_t i = 0; i < needed; ++i) {
+                dst.mStorage.push_back(Rect(stack_buf[i].left, stack_buf[i].top,
+                                            stack_buf[i].right, stack_buf[i].bottom));
+            }
+            dst.mStorage.push_back(Rect(bounds.left, bounds.top, bounds.right, bounds.bottom));
+        } else {
+            dst.mStorage.resize(needed + 1);
+            yasvara_ui_region_boolean_op(
+                    op, reinterpret_cast<const UiRect*>(lhs_rects), lhs_count,
+                    reinterpret_cast<const UiRect*>(rhs_rects), rhs_count,
+                    reinterpret_cast<UiRect*>(dst.mStorage.data()), needed, &bounds);
+            dst.mStorage[needed] = Rect(bounds.left, bounds.top, bounds.right, bounds.bottom);
+        }
+#if defined(VALIDATE_REGIONS)
+        validate(lhs, "boolean_operation: lhs");
+        validate(rhs, "boolean_operation: rhs");
+        validate(dst, "boolean_operation: dst");
+#endif
+        return;
+    }
+#endif
+
     region_operator<Rect>::region lhs_region(lhs_rects, lhs_count);
     region_operator<Rect>::region rhs_region(rhs_rects, rhs_count, dx, dy);
     region_operator<Rect> operation(op, lhs_region, rhs_region);
@@ -801,11 +845,15 @@ void Region::translate(Region& reg, int dx, int dy)
 #endif
         size_t count = reg.mStorage.size();
         Rect* rects = reg.mStorage.data();
+#ifdef YASVARA_UI_RUST_CORE
+        yasvara_ui_region_translate_inplace(reinterpret_cast<UiRect*>(rects), count, dx, dy);
+#else
         while (count) {
             rects->offsetBy(dx, dy);
             rects++;
             count--;
         }
+#endif
 #if defined(VALIDATE_REGIONS)
         validate(reg, "translate (after)");
 #endif

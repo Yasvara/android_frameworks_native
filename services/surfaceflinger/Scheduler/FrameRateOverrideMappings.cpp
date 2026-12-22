@@ -20,28 +20,21 @@
 namespace android::scheduler {
 using FrameRateOverride = DisplayEventReceiver::Event::FrameRateOverride;
 
+FrameRateOverrideMappings::FrameRateOverrideMappings() : mMappings(sf_rs_rate_mappings_new()) {}
+FrameRateOverrideMappings::~FrameRateOverrideMappings() = default;
+
+size_t FrameRateOverrideMappings::maxOverridesCount() const {
+    return sf_rs_rate_mappings_max_count(mMappings.get());
+}
+
 std::optional<Fps> FrameRateOverrideMappings::getFrameRateOverrideForUid(
         uid_t uid, bool supportsFrameRateOverrideByContent) const {
     std::lock_guard lock(mFrameRateOverridesLock);
-
-    {
-        const auto iter = mFrameRateOverridesFromBackdoor.find(uid);
-        if (iter != mFrameRateOverridesFromBackdoor.end()) {
-            return iter->second;
-        }
+    float hz = 0.f;
+    if (sf_rs_rate_mappings_get(mMappings.get(), static_cast<uint32_t>(uid),
+                                supportsFrameRateOverrideByContent, &hz)) {
+        return Fps::fromValue(hz);
     }
-
-    if (!supportsFrameRateOverrideByContent) {
-        return std::nullopt;
-    }
-
-    {
-        const auto iter = mFrameRateOverridesByContent.find(uid);
-        if (iter != mFrameRateOverridesByContent.end()) {
-            return iter->second;
-        }
-    }
-
     return std::nullopt;
 }
 
@@ -49,24 +42,15 @@ std::vector<FrameRateOverride> FrameRateOverrideMappings::getAllFrameRateOverrid
         bool supportsFrameRateOverrideByContent) {
     std::lock_guard lock(mFrameRateOverridesLock);
 
+    const size_t maxCount = maxOverridesCount() * 2;
+    std::vector<SfUidFloatEntry> tmp(maxCount);
+    const size_t count = sf_rs_rate_mappings_export_all(
+            mMappings.get(), supportsFrameRateOverrideByContent, tmp.data(), tmp.size());
     std::vector<FrameRateOverride> overrides;
-    overrides.reserve(maxOverridesCount());
-
-    for (const auto& [uid, frameRate] : mFrameRateOverridesFromBackdoor) {
-        overrides.emplace_back(FrameRateOverride{uid, frameRate.getValue()});
+    overrides.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        overrides.emplace_back(FrameRateOverride{static_cast<uid_t>(tmp[i].uid), tmp[i].value});
     }
-
-    if (!supportsFrameRateOverrideByContent) {
-        return overrides;
-    }
-
-    for (const auto& [uid, frameRate] : mFrameRateOverridesByContent) {
-        if (std::find_if(overrides.begin(), overrides.end(),
-                         [uid = uid](auto i) { return i.uid == uid; }) == overrides.end()) {
-            overrides.emplace_back(FrameRateOverride{uid, frameRate.getValue()});
-        }
-    }
-
     return overrides;
 }
 
@@ -80,21 +64,27 @@ void FrameRateOverrideMappings::dump(utils::Dumper& dumper) const {
 
     if (!hasOverrides) return;
 
-    dump(dumper, "setFrameRate"sv, mFrameRateOverridesByContent);
-    dump(dumper, "Backdoor"sv, mFrameRateOverridesFromBackdoor);
+    dumpTable(dumper, "setFrameRate"sv, /*backdoor=*/false);
+    dumpTable(dumper, "Backdoor"sv, /*backdoor=*/true);
 }
 
-void FrameRateOverrideMappings::dump(utils::Dumper& dumper, std::string_view name,
-                                     const UidToFrameRateOverride& overrides) const {
-    if (overrides.empty()) return;
+void FrameRateOverrideMappings::dumpTable(utils::Dumper& dumper, std::string_view name,
+                                          bool backdoor) const {
+    const size_t cap = maxOverridesCount();
+    if (cap == 0) return;
+    std::vector<SfUidFloatEntry> tmp(cap);
+    const size_t count =
+            sf_rs_rate_mappings_export_table(mMappings.get(), backdoor, tmp.data(), tmp.size());
+    if (count == 0) return;
 
     utils::Dumper::Indent indent(dumper);
     dumper.dump(name);
     {
         utils::Dumper::Indent indent(dumper);
-        for (const auto& [uid, frameRate] : overrides) {
+        for (size_t i = 0; i < count; ++i) {
             using namespace std::string_view_literals;
-            dumper.dump("(uid, frameRate)"sv, uid, frameRate);
+            dumper.dump("(uid, frameRate)"sv, static_cast<uid_t>(tmp[i].uid),
+                        Fps::fromValue(tmp[i].value));
         }
     }
 }
@@ -102,24 +92,17 @@ void FrameRateOverrideMappings::dump(utils::Dumper& dumper, std::string_view nam
 bool FrameRateOverrideMappings::updateFrameRateOverridesByContent(
         const UidToFrameRateOverride& frameRateOverrides) {
     std::lock_guard lock(mFrameRateOverridesLock);
-    if (!std::equal(mFrameRateOverridesByContent.begin(), mFrameRateOverridesByContent.end(),
-                    frameRateOverrides.begin(), frameRateOverrides.end(),
-                    [](const auto& lhs, const auto& rhs) {
-                        return lhs.first == rhs.first && isApproxEqual(lhs.second, rhs.second);
-                    })) {
-        mFrameRateOverridesByContent = frameRateOverrides;
-        return true;
+    std::vector<SfUidFloatEntry> flat;
+    flat.reserve(frameRateOverrides.size());
+    for (const auto& [uid, fps] : frameRateOverrides) {
+        flat.push_back(SfUidFloatEntry{static_cast<uint32_t>(uid), fps.getValue()});
     }
-    return false;
+    return sf_rs_rate_mappings_update_content(mMappings.get(), flat.data(), flat.size());
 }
 
 void FrameRateOverrideMappings::setPreferredRefreshRateForUid(FrameRateOverride frameRateOverride) {
     std::lock_guard lock(mFrameRateOverridesLock);
-    if (frameRateOverride.frameRateHz != 0.f) {
-        mFrameRateOverridesFromBackdoor[frameRateOverride.uid] =
-                Fps::fromValue(frameRateOverride.frameRateHz);
-    } else {
-        mFrameRateOverridesFromBackdoor.erase(frameRateOverride.uid);
-    }
+    sf_rs_rate_mappings_set_backdoor(mMappings.get(), static_cast<uint32_t>(frameRateOverride.uid),
+                                     frameRateOverride.frameRateHz);
 }
 } // namespace android::scheduler

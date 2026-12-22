@@ -24,6 +24,9 @@
 #include <ui/Region.h>
 #include <ui/Transform.h>
 #include <utils/String8.h>
+#ifdef YASVARA_UI_RUST_CORE
+#include <yasvara_ui_core.h>
+#endif
 
 namespace android::ui {
 
@@ -67,6 +70,9 @@ Transform Transform::operator*(const Transform& rhs) const {
     if (rhs.mType == IDENTITY)
         return r;
 
+#ifdef YASVARA_UI_RUST_CORE
+    yasvara_ui_transform_mat33_mul(&mMatrix[0][0], &rhs.mMatrix[0][0], &r.mMatrix[0][0]);
+#else
     // TODO: we could use mType to optimize the matrix multiply
     const mat33& A(mMatrix);
     const mat33& B(rhs.mMatrix);
@@ -79,6 +85,7 @@ Transform Transform::operator*(const Transform& rhs) const {
         D[1][i] = v0*B[1][0] + v1*B[1][1] + v2*B[1][2];
         D[2][i] = v0*B[2][0] + v1*B[2][1] + v2*B[2][2];
     }
+#endif
     r.mType |= rhs.mType;
 
     // TODO: we could recompute this value from r and rhs
@@ -264,6 +271,16 @@ Rect Transform::makeBounds(int w, int h) const {
 
 Rect Transform::transform(const Rect& bounds, bool roundOutwards) const {
     Rect r;
+#ifdef YASVARA_UI_RUST_CORE
+    if (roundOutwards) {
+        yasvara_ui_transform_rect_outwards(&mMatrix[0][0], reinterpret_cast<const UiRect*>(&bounds),
+                                           reinterpret_cast<UiRect*>(&r));
+    } else {
+        yasvara_ui_transform_rect(&mMatrix[0][0], reinterpret_cast<const UiRect*>(&bounds),
+                                  reinterpret_cast<UiRect*>(&r));
+    }
+    return r;
+#else
     vec2 lt( bounds.left,  bounds.top    );
     vec2 rt( bounds.right, bounds.top    );
     vec2 lb( bounds.left,  bounds.bottom );
@@ -287,9 +304,16 @@ Rect Transform::transform(const Rect& bounds, bool roundOutwards) const {
     }
 
     return r;
+#endif
 }
 
 FloatRect Transform::transform(const FloatRect& bounds) const {
+    FloatRect r;
+#ifdef YASVARA_UI_RUST_CORE
+    yasvara_ui_transform_float_rect(&mMatrix[0][0], reinterpret_cast<const UiFloatRect*>(&bounds),
+                                    reinterpret_cast<UiFloatRect*>(&r));
+    return r;
+#else
     vec2 lt(bounds.left, bounds.top);
     vec2 rt(bounds.right, bounds.top);
     vec2 lb(bounds.left, bounds.bottom);
@@ -300,13 +324,13 @@ FloatRect Transform::transform(const FloatRect& bounds) const {
     lb = transform(lb);
     rb = transform(rb);
 
-    FloatRect r;
     r.left = std::min({lt[0], rt[0], lb[0], rb[0]});
     r.top = std::min({lt[1], rt[1], lb[1], rb[1]});
     r.right = std::max({lt[0], rt[0], lb[0], rb[0]});
     r.bottom = std::max({lt[1], rt[1], lb[1], rb[1]});
 
     return r;
+#endif
 }
 
 Region Transform::transform(const Region& reg) const {
@@ -331,6 +355,9 @@ Region Transform::transform(const Region& reg) const {
 
 uint32_t Transform::type() const {
     if (mType & UNKNOWN_TYPE) {
+#ifdef YASVARA_UI_RUST_CORE
+        mType = yasvara_ui_transform_classify_type(&mMatrix[0][0]);
+#else
         // recompute what this transform is
 
         const mat33& M(mMatrix);
@@ -377,6 +404,7 @@ uint32_t Transform::type() const {
 
         if (!isZero(x) || !isZero(y))
             mType |= TRANSLATE;
+#endif
     }
     return mType;
 }
@@ -394,6 +422,13 @@ Transform Transform::inverse() const {
         result.mMatrix[2][0] = -result.mMatrix[2][0];
         result.mMatrix[2][1] = -result.mMatrix[2][1];
     } else {
+#ifdef YASVARA_UI_RUST_CORE
+        yasvara_ui_transform_mat33_inverse(&mMatrix[0][0], &result.mMatrix[0][0]);
+        result.mType = mType;
+        if (getOrientation() & ROT_90) {
+            result.mType |= UNKNOWN_TYPE;
+        }
+#else
         // a c 0
         // b d 0
         // x y 1
@@ -421,6 +456,7 @@ Transform Transform::inverse() const {
         T = result.transform(T);
         result.mMatrix[2][0] = T[0];
         result.mMatrix[2][1] = T[1];
+#endif
     }
     return result;
 }

@@ -38,6 +38,7 @@
 #include <scheduler/Time.h>
 
 #include <com_android_graphics_libgui_flags.h>
+#include <surfaceflinger_rs.h>
 
 #include <optional>
 #include <thread>
@@ -713,8 +714,28 @@ void Output::ensureOutputLayerIfVisible(sp<compositionengine::LayerFE>& layerFE,
         coverage.aboveCoveredLayersExcludingOverlays->orSelf(visibleRegion);
     }
 
+    // Fast-path NEON128 AABB occlusion check before Region::subtractSelf
+    auto subtractOpaqueFast = [](Region& target, const Region& opaque) {
+        if (target.isEmpty() || opaque.isEmpty()) return;
+        size_t opaqueCount = 0;
+        const Rect* opaqueRects = opaque.getArray(&opaqueCount);
+        static_assert(sizeof(Rect) == sizeof(SfRectI32) && alignof(Rect) == alignof(SfRectI32));
+        const Rect b = target.getBounds();
+        const SfRectI32 targetBounds{b.left, b.top, b.right, b.bottom};
+        const uint8_t occ = sf_rs_aabb_occlusion_check(
+                &targetBounds, reinterpret_cast<const SfRectI32*>(opaqueRects), opaqueCount);
+        if (occ == SF_RS_OCCLUSION_DISJOINT) {
+            return;
+        }
+        if (occ == SF_RS_OCCLUSION_FULLY_COVERED) {
+            target.clear();
+            return;
+        }
+        target.subtractSelf(opaque);
+    };
+
     // subtract the opaque region covered by the layers above us
-    visibleRegion.subtractSelf(coverage.aboveOpaqueLayers);
+    subtractOpaqueFast(visibleRegion, coverage.aboveOpaqueLayers);
 
     if (visibleRegion.isEmpty()) {
         return;
@@ -759,7 +780,7 @@ void Output::ensureOutputLayerIfVisible(sp<compositionengine::LayerFE>& layerFE,
         const Region oldExposed = oldVisibleRegion - oldCoveredRegion;
         dirty = (visibleRegion & oldCoveredRegion) | (newExposed - oldExposed);
     }
-    dirty.subtractSelf(coverage.aboveOpaqueLayers);
+    subtractOpaqueFast(dirty, coverage.aboveOpaqueLayers);
 
     // accumulate to the screen dirty region
     coverage.dirtyRegion.orSelf(dirty);

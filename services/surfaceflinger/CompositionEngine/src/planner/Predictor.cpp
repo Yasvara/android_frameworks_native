@@ -17,66 +17,55 @@
 // #define LOG_NDEBUG 0
 
 #include <compositionengine/impl/planner/Predictor.h>
+#include <ftl/small_vector.h>
+#include <surfaceflinger_rs.h>
 
 namespace android::compositionengine::impl::planner {
 
 std::optional<LayerStack::ApproximateMatch> LayerStack::getApproximateMatch(
         const std::vector<const LayerState*>& other) const {
     // Differing numbers of layers are never an approximate match
-    if (mLayers.size() != other.size()) {
+    const size_t n = mLayers.size();
+    if (n != other.size()) {
         return std::nullopt;
     }
 
-    std::optional<ApproximateMatch> approximateMatch = {};
-    for (size_t i = 0; i < mLayers.size(); ++i) {
-        // Skip identical layers
-        if (mLayers[i].getHash() == other[i]->getHash()) {
-            continue;
-        }
+    ftl::SmallVector<uint64_t, 32> lhsHashes;
+    ftl::SmallVector<uint64_t, 32> rhsHashes;
+    ftl::SmallVector<int32_t, 32> lhsComp;
+    ftl::SmallVector<int32_t, 32> rhsComp;
+    for (size_t i = 0; i < n; ++i) {
+        lhsHashes.push_back(static_cast<uint64_t>(mLayers[i].getHash()));
+        rhsHashes.push_back(static_cast<uint64_t>(other[i]->getHash()));
+        lhsComp.push_back(static_cast<int32_t>(mLayers[i].getCompositionType()));
+        rhsComp.push_back(static_cast<int32_t>(other[i]->getCompositionType()));
+    }
 
-        // Skip layers where both are client-composited, since that doesn't change the
-        // composition plan
-        if (mLayers[i].getCompositionType() ==
-                    aidl::android::hardware::graphics::composer3::Composition::CLIENT &&
-            other[i]->getCompositionType() ==
-                    aidl::android::hardware::graphics::composer3::Composition::CLIENT) {
-            continue;
-        }
+    size_t diffIdx = 0;
+    const uint8_t status = sf_rs_planner_find_approx_mismatch(
+            lhsHashes.data(), rhsHashes.data(), lhsComp.data(), rhsComp.data(), n,
+            static_cast<int32_t>(
+                    aidl::android::hardware::graphics::composer3::Composition::CLIENT),
+            &diffIdx);
 
-        // If layers differ in composition type, their stacks are too different
-        if (mLayers[i].getCompositionType() != other[i]->getCompositionType()) {
-            return std::nullopt;
-        }
+    if (status == SF_RS_PLANNER_APPROX_NO_MATCH) {
+        return std::nullopt;
+    }
 
-        // If layers are not identical, but we already detected a prior approximate match for a
-        // previous layer, the LayerStacks differ by too much, so return nothing
-        if (approximateMatch) {
-            return std::nullopt;
-        }
-
-        ftl::Flags<LayerStateField> differingFields = mLayers[i].getDifferingFields(*other[i]);
-
-        // If we don't find an approximate match on this layer, then the LayerStacks differ
-        // by too much, so return nothing
+    if (status == SF_RS_PLANNER_APPROX_SINGLE_DIFF) {
+        ftl::Flags<LayerStateField> differingFields =
+                mLayers[diffIdx].getDifferingFields(*other[diffIdx]);
         const int differingFieldCount = __builtin_popcount(differingFields.get());
         if (differingFieldCount <= kMaxDifferingFields) {
-            approximateMatch = ApproximateMatch{
-                    .differingIndex = i,
+            return ApproximateMatch{
+                    .differingIndex = diffIdx,
                     .differingFields = differingFields,
             };
-        } else {
-            return std::nullopt;
         }
+        return std::nullopt;
     }
 
-    if (approximateMatch) {
-        return approximateMatch;
-    }
-
-    // If we make it through the layer-by-layer comparison without an approximate match,
-    // it means that all layers were either identical or had client-composited layers in common,
-    // which don't affect the composition strategy, so return a successful result with
-    // no differences.
+    // All layers were either identical or had client-composited layers in common.
     return ApproximateMatch{
             .differingIndex = 0,
             .differingFields = {},

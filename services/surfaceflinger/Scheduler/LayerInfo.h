@@ -25,6 +25,7 @@
 #include <ui/LayerStack.h>
 #include <ui/Transform.h>
 #include <utils/Timers.h>
+#include <surfaceflinger_rs.h>
 
 #include <scheduler/Fps.h>
 #include <scheduler/Seamlessness.h>
@@ -277,7 +278,8 @@ private:
         static constexpr auto HISTORY_SIZE = 90;
         static constexpr std::chrono::nanoseconds HISTORY_DURATION = 2s;
 
-        RefreshRateHistory(const std::string& name) : mName(name) {}
+        RefreshRateHistory(const std::string& name);
+        ~RefreshRateHistory();
 
         // Clears History
         void clear();
@@ -289,12 +291,6 @@ private:
         friend class LayerHistoryTest;
         friend class LayerHistoryIntegrationTest;
 
-        // Holds the refresh rate when it was calculated
-        struct RefreshRateData {
-            Fps refreshRate;
-            nsecs_t timestamp = 0;
-        };
-
         // Holds tracing strings
         struct HeuristicTraceTagData {
             std::string min;
@@ -303,12 +299,12 @@ private:
             std::string average;
         };
 
-        Fps selectRefreshRate(const RefreshRateSelector&) const;
+        Fps selectRefreshRate(const RefreshRateSelector&, const SfRefreshRateStats& stats) const;
         HeuristicTraceTagData makeHeuristicTraceTagData() const;
 
         const std::string mName;
         mutable std::optional<HeuristicTraceTagData> mHeuristicTraceTagData;
-        std::deque<RefreshRateData> mRefreshRates;
+        SfRefreshRateHistory* mHistory = nullptr;
         static constexpr float MARGIN_CONSISTENT_FPS = 1.0;
         static constexpr float MARGIN_CONSISTENT_FPS_FOR_CLOSEST_REFRESH_RATE = 5.0;
     };

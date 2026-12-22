@@ -1545,6 +1545,28 @@ bool InputDispatcher::shouldPruneInboundQueueLocked(const MotionEntry& motionEnt
 }
 
 bool InputDispatcher::enqueueInboundEventLocked(std::unique_ptr<EventEntry> newEntry) {
+    // Coalesce consecutive touchscreen ACTION_MOVE events in-place if mInboundQueue already
+    // holds >= 4 pending events (prevents 16K Hz producer bursts from building FIFO lag).
+    if (mInboundQueue.size() >= 4 && newEntry->type == EventEntry::Type::MOTION &&
+        !newEntry->injectionState) {
+        const auto& newMotion = static_cast<const MotionEntry&>(*newEntry);
+        if (isFromSource(newMotion.source, AINPUT_SOURCE_TOUCHSCREEN) &&
+            newMotion.action == AMOTION_EVENT_ACTION_MOVE) {
+            auto& back = mInboundQueue.back();
+            if (back->type == EventEntry::Type::MOTION && !back->injectionState) {
+                const auto& backMotion = static_cast<const MotionEntry&>(*back);
+                if (backMotion.action == AMOTION_EVENT_ACTION_MOVE &&
+                    backMotion.deviceId == newMotion.deviceId &&
+                    backMotion.source == newMotion.source &&
+                    backMotion.displayId == newMotion.displayId &&
+                    backMotion.getPointerCount() == newMotion.getPointerCount()) {
+                    back = std::move(newEntry);
+                    return false;
+                }
+            }
+        }
+    }
+
     bool needWake = mInboundQueue.empty();
     mInboundQueue.push_back(std::move(newEntry));
     const EventEntry& entry = *(mInboundQueue.back());
@@ -4071,6 +4093,32 @@ void InputDispatcher::enqueueDispatchEntryLocked(const std::shared_ptr<Connectio
         }
     }
 
+    // Backpressure coalescing for high-rate (4K/8K/16K Hz) ACTION_MOVE streams:
+    // whenever outboundQueue already holds an unsent ACTION_MOVE (e.g. while waitQueue is at
+    // its in-flight cap or the socket returned WOULD_BLOCK), replace it in-place with the
+    // freshest coordinates so neither MOVE latency nor ACTION_UP ever queues up.
+    if (eventEntry->type == EventEntry::Type::MOTION && !eventEntry->injectionState &&
+        !connection->outboundQueue.empty()) {
+        const auto& newMotion = static_cast<const MotionEntry&>(*eventEntry);
+        if (newMotion.action == AMOTION_EVENT_ACTION_MOVE) {
+            auto& back = connection->outboundQueue.back();
+            if (back->eventEntry->type == EventEntry::Type::MOTION &&
+                !back->eventEntry->injectionState &&
+                back->targetFlags == dispatchEntry->targetFlags &&
+                back->resolvedMotionFlags == dispatchEntry->resolvedMotionFlags) {
+                const auto& backMotion = static_cast<const MotionEntry&>(*back->eventEntry);
+                if (backMotion.action == AMOTION_EVENT_ACTION_MOVE &&
+                    backMotion.deviceId == newMotion.deviceId &&
+                    backMotion.source == newMotion.source &&
+                    backMotion.displayId == newMotion.displayId &&
+                    backMotion.getPointerCount() == newMotion.getPointerCount()) {
+                    back->eventEntry = eventEntry;
+                    return;
+                }
+            }
+        }
+    }
+
     // Remember that we are waiting for this dispatch to complete.
     if (dispatchEntry->hasForegroundTarget()) {
         incrementPendingForegroundDispatches(*eventEntry);
@@ -4117,6 +4165,18 @@ void InputDispatcher::processInteractionsLocked(const EventEntry& entry,
             motionEntry.action == AMOTION_EVENT_ACTION_CANCEL ||
             MotionEvent::getActionMasked(motionEntry.action) == AMOTION_EVENT_ACTION_POINTER_UP) {
             return;
+        }
+        // Throttle repetitive ACTION_MOVE interaction callbacks to <= 20 Hz when this display
+        // already has an active interaction record (avoids 16,000 command-queue lambdas/sec).
+        static nsecs_t sLastMoveInteractionTime = 0;
+        if (motionEntry.action == AMOTION_EVENT_ACTION_MOVE) {
+            const ui::LogicalDisplayId dispId = getTargetDisplayId(entry);
+            if ((motionEntry.eventTime - sLastMoveInteractionTime) < 50'000'000LL &&
+                mInteractionConnectionTokensByDisplay.find(dispId) !=
+                        mInteractionConnectionTokensByDisplay.end()) {
+                return;
+            }
+            sLastMoveInteractionTime = motionEntry.eventTime;
         }
         deviceId = motionEntry.deviceId;
         eventTime = motionEntry.eventTime;
@@ -4240,6 +4300,18 @@ void InputDispatcher::startDispatchCycleLocked(nsecs_t currentTime,
 
     while (connection->status == Connection::Status::NORMAL && !connection->outboundQueue.empty()) {
         std::unique_ptr<DispatchEntry>& dispatchEntry = connection->outboundQueue.front();
+        // Anti-bufferbloat cap for high-rate ACTION_MOVE: if the app already has >= 16
+        // unacknowledged events in-flight in waitQueue and this is the sole queued MOVE,
+        // hold it in outboundQueue so subsequent MOVEs coalesce in-place until the app
+        // drains (urgent DOWN/UP/CANCEL behind it immediately break this cap and flush).
+        if (connection->waitQueue.size() >= 16 && connection->outboundQueue.size() == 1 &&
+            dispatchEntry->eventEntry->type == EventEntry::Type::MOTION &&
+            !dispatchEntry->eventEntry->injectionState) {
+            const auto& m = static_cast<const MotionEntry&>(*(dispatchEntry->eventEntry));
+            if (m.action == AMOTION_EVENT_ACTION_MOVE) {
+                break;
+            }
+        }
         dispatchEntry->deliveryTime = currentTime;
         const std::chrono::nanoseconds timeout = getDispatchingTimeoutLocked(connection);
         dispatchEntry->timeoutTime = currentTime + timeout.count();
@@ -5202,7 +5274,14 @@ void InputDispatcher::notifyMotion(const NotifyMotionArgs& args) {
         if (args.id != android::os::IInputConstants::INVALID_INPUT_EVENT_ID &&
             IdGenerator::getSource(args.id) == IdGenerator::Source::INPUT_READER &&
             !mInputFilterEnabled) {
-            mLatencyTracker.trackListener(args);
+            static nsecs_t sLastMoveLatencyTrackTime = 0;
+            const bool isMove = args.action == AMOTION_EVENT_ACTION_MOVE;
+            if (!isMove || (args.eventTime - sLastMoveLatencyTrackTime) >= 4'000'000LL) {
+                if (isMove) {
+                    sLastMoveLatencyTrackTime = args.eventTime;
+                }
+                mLatencyTracker.trackListener(args);
+            }
         }
 
         needWake = enqueueInboundEventLocked(std::move(newEntry));

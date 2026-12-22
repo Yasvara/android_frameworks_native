@@ -17,23 +17,15 @@ license {
     ],
 }
 
-cc_binary {
+rust_binary {
     name: "atrace",
-    srcs: ["atrace.cpp"],
-    cflags: [
-        "-Wall",
-        "-Werror",
-    ],
-
+    defaults: ["yasvara_hw_rust_defaults"],
+    prefer_rlib: true,
+    crate_name: "atrace",
+    edition: "2021",
+    srcs: ["rust/src/main.rs"],
     shared_libs: [
-        "libbinder",
-        "libhidlbase",
-        "liblog",
-        "libutils",
-        "libcutils",
         "libz",
-        "libbase",
-        "android.hardware.atrace@1.0",
     ],
 
     init_rc: ["atrace.rc"],

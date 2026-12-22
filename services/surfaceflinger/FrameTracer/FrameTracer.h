@@ -18,10 +18,12 @@
 
 #include <perfetto/trace/android/graphics_frame_event.pbzero.h>
 #include <perfetto/tracing.h>
+#include <surfaceflinger_rs.h>
 #include <ui/FenceTime.h>
 
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace android {
 
@@ -73,17 +75,70 @@ public:
     static constexpr nsecs_t kFenceSignallingDeadline = 60'000'000'000; // 60 seconds
 
 private:
-    struct PendingFence {
-        uint64_t frameNumber;
-        FrameEvent::BufferEventType type;
-        std::shared_ptr<FenceTime> fence;
-        nsecs_t startTime;
+    struct PendingFenceQueue {
+        SfPendingFenceRing* ring = nullptr;
+        std::vector<std::shared_ptr<FenceTime>> fenceSlots;
+        std::vector<uint32_t> freeSlots;
+
+        PendingFenceQueue() : ring(sf_rs_pending_fence_ring_new()) {}
+        ~PendingFenceQueue() { sf_rs_pending_fence_ring_free(ring); }
+        PendingFenceQueue(const PendingFenceQueue&) = delete;
+        PendingFenceQueue& operator=(const PendingFenceQueue&) = delete;
+        PendingFenceQueue(PendingFenceQueue&& other) noexcept
+              : ring(other.ring),
+                fenceSlots(std::move(other.fenceSlots)),
+                freeSlots(std::move(other.freeSlots)) {
+            other.ring = nullptr;
+        }
+        PendingFenceQueue& operator=(PendingFenceQueue&& other) noexcept {
+            if (this != &other) {
+                sf_rs_pending_fence_ring_free(ring);
+                ring = other.ring;
+                fenceSlots = std::move(other.fenceSlots);
+                freeSlots = std::move(other.freeSlots);
+                other.ring = nullptr;
+            }
+            return *this;
+        }
+
+        void push(uint64_t frameNumber, FrameEvent::BufferEventType type,
+                  const std::shared_ptr<FenceTime>& fence, nsecs_t startTime) {
+            if (!ring) {
+                ring = sf_rs_pending_fence_ring_new();
+            }
+            uint32_t slotIdx = 0;
+            if (!freeSlots.empty()) {
+                slotIdx = freeSlots.back();
+                freeSlots.pop_back();
+                fenceSlots[slotIdx] = fence;
+            } else {
+                slotIdx = static_cast<uint32_t>(fenceSlots.size());
+                fenceSlots.push_back(fence);
+            }
+            SfPendingFenceEntry entry{
+                    .frame_number = frameNumber,
+                    .start_time_ns = startTime,
+                    .fence_type = static_cast<int32_t>(type),
+                    .fence_slot_idx = slotIdx,
+            };
+            sf_rs_pending_fence_ring_push(ring, entry);
+        }
+
+        void swapRemove(size_t idx) {
+            uint32_t freedSlot = 0;
+            if (sf_rs_pending_fence_ring_swap_remove(ring, idx, &freedSlot)) {
+                if (freedSlot < fenceSlots.size()) {
+                    fenceSlots[freedSlot].reset();
+                    freeSlots.push_back(freedSlot);
+                }
+            }
+        }
     };
 
     struct TraceRecord {
         std::string layerName;
         using BufferID = uint64_t;
-        std::unordered_map<BufferID, std::vector<PendingFence>> pendingFences;
+        std::unordered_map<BufferID, PendingFenceQueue> pendingFences;
     };
 
     // Checks if any pending fences for a layer and buffer have signalled and, if they have, creates

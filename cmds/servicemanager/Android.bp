@@ -64,35 +64,159 @@ cc_defaults {
     },
 }
 
-cc_binary {
+rust_library_rlib {
+    name: "libservicemanager_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "servicemanager_rs",
+    srcs: ["rust/src/lib.rs"],
+    features: [
+        "yasvara_hw",
+        "binder_bridge",
+    ],
+    rustlibs: [
+        "libyasvara_hw",
+    ],
+    shared_libs: [
+        "libselinux",
+    ],
+    vendor_available: true,
+    recovery_available: true,
+}
+
+cc_library_static {
+    name: "libservicemanager_bridge",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-DANDROID_UTILS_REF_BASE_DISABLE_IMPLICIT_CONSTRUCTION",
+    ],
+    srcs: [
+        "rust/binder_vintf_bridge.cpp",
+    ],
+    local_include_dirs: [
+        "rust",
+        ".",
+    ],
+    shared_libs: [
+        "libbase",
+        "libbinder",
+        "libcutils",
+        "liblog",
+        "libutils",
+        "libselinux",
+        "libvintf",
+    ],
+    vendor_available: true,
+    recovery_available: true,
+    target: {
+        vendor: {
+            cflags: [
+                "-DVENDORSERVICEMANAGER=1",
+            ],
+            exclude_shared_libs: [
+                "libvintf",
+            ],
+        },
+    },
+}
+
+rust_binary {
     name: "servicemanager",
-    defaults: ["servicemanager_defaults"],
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "servicemanager",
+    srcs: ["rust/src/main.rs"],
+    features: [
+        "yasvara_hw",
+        "binder_bridge",
+    ],
+    prefer_rlib: true,
+    rustlibs: [
+        "libservicemanager_rs",
+        "libyasvara_hw",
+    ],
+    static_libs: [
+        "libservicemanager_bridge",
+    ],
+    shared_libs: [
+        "libbase",
+        "libbinder",
+        "libc++",
+        "libcutils",
+        "liblog",
+        "libutils",
+        "libselinux",
+        "libvintf",
+    ],
     init_rc: ["servicemanager.rc"],
-    srcs: ["main.cpp"],
     bootstrap: true,
 }
 
-cc_binary {
+rust_binary {
     name: "servicemanager.recovery",
     stem: "servicemanager",
     recovery: true,
-    defaults: ["servicemanager_defaults"],
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "servicemanager",
+    srcs: ["rust/src/main.rs"],
+    features: [
+        "yasvara_hw",
+        "binder_bridge",
+        "recovery",
+    ],
+    prefer_rlib: true,
+    rustlibs: [
+        "libservicemanager_rs",
+        "libyasvara_hw",
+    ],
+    static_libs: [
+        "libservicemanager_bridge",
+    ],
+    shared_libs: [
+        "libbase",
+        "libbinder",
+        "libc++",
+        "libcutils",
+        "liblog",
+        "libutils",
+        "libselinux",
+        "libvintf",
+    ],
     init_rc: ["servicemanager.recovery.rc"],
-    srcs: ["main.cpp"],
 }
 
-cc_binary {
+rust_binary {
     name: "vndservicemanager",
-    defaults: ["servicemanager_defaults"],
-    init_rc: ["vndservicemanager.rc"],
     vendor: true,
-    cflags: [
-        "-DVENDORSERVICEMANAGER=1",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "vndservicemanager",
+    srcs: ["rust/src/main.rs"],
+    features: [
+        "yasvara_hw",
+        "binder_bridge",
+        "vendor",
     ],
+    prefer_rlib: true,
+    rustlibs: [
+        "libservicemanager_rs",
+        "libyasvara_hw",
+    ],
+    static_libs: [
+        "libservicemanager_bridge",
+    ],
+    shared_libs: [
+        "libbase",
+        "libbinder",
+        "libc++",
+        "libcutils",
+        "liblog",
+        "libutils",
+        "libselinux",
+    ],
+    init_rc: ["vndservicemanager.rc"],
     required: [
         "vndservice",
     ],
-    srcs: ["main.cpp"],
 }
 
 cc_test {

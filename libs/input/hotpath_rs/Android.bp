@@ -1,0 +1,28 @@
+// Copyright 2026 Yasvara OS
+// libinput hot-path Rust FFI static library (Rust Edition 2024, baseline AArch64 NEON128, 0 SVE/SVE2)
+
+package {
+    default_applicable_licenses: ["frameworks_native_license"],
+}
+
+cc_library_headers {
+    name: "libinput_hotpath_rs_headers",
+    host_supported: true,
+    export_include_dirs: ["include"],
+}
+
+rust_ffi_static {
+    name: "libinput_hotpath_rs",
+    host_supported: true,
+    crate_name: "input_hotpath_rs",
+    edition: "2024",
+    srcs: ["src/lib.rs"],
+}
+
+rust_test_host {
+    name: "libinput_hotpath_rs_test",
+    crate_name: "input_hotpath_rs_test",
+    edition: "2024",
+    srcs: ["src/lib.rs"],
+    test_suites: ["general-tests"],
+}

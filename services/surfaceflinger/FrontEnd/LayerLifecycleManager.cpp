@@ -98,6 +98,7 @@ void LayerLifecycleManager::addLayers(std::vector<std::unique_ptr<RequestedLayer
             doMirror(layer);
         } else if (layer.displayIdToMirror.has_value()) {
             layer.layerStack = ui::UNASSIGNED_LAYER_STACK;
+            mLayersWithDisplayMirror.push_back(layer.id);
         } else {
             layer.layerIdToMirror = linkLayer(layer.layerIdToMirror, layer.id);
         }
@@ -113,14 +114,14 @@ void LayerLifecycleManager::addLayers(std::vector<std::unique_ptr<RequestedLayer
 void LayerLifecycleManager::updateDisplayMirrors(
         const ui::DisplayMap<ui::LayerStack, frontend::DisplayInfo>& frontEndDisplaysInfo,
         bool frontEndDisplaysInfoChanged) {
-    if (!frontEndDisplaysInfoChanged && mAddedLayers.empty()) {
+    if ((!frontEndDisplaysInfoChanged && mAddedLayers.empty()) ||
+        mLayersWithDisplayMirror.empty()) {
         return;
     }
 
-    for (const std::unique_ptr<RequestedLayerState>& layer : mLayers) {
-        LOG_IF(FATAL, layer == nullptr)
-                << "Null layer found when iterating mLayers in " << __func__;
-        if (!layer->displayIdToMirror.has_value()) {
+    for (uint32_t layerId : mLayersWithDisplayMirror) {
+        RequestedLayerState* layer = getLayerFromId(layerId);
+        if (layer == nullptr || !layer->displayIdToMirror.has_value()) {
             continue;
         }
         const auto displayInfoIter =
@@ -198,6 +199,9 @@ void LayerLifecycleManager::onHandlesDestroyed(
         } else {
             layer.layerIdToMirror = unlinkLayer(layer.layerIdToMirror, layer.id);
             layer.mirrorIds.clear();
+        }
+        if (layer.displayIdToMirror.has_value()) {
+            swapErase(mLayersWithDisplayMirror, layer.id);
         }
 
         layer.touchCropId = unlinkLayer(layer.touchCropId, layer.id);

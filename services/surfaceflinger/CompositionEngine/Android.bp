@@ -42,6 +42,7 @@ cc_defaults {
         "libguiflags",
         "libmath",
         "librenderengine",
+        "libsurfaceflinger_rs",
         "libtimestats",
         "libtonemap",
         "libaidlcommonsupport",
@@ -57,6 +58,7 @@ cc_defaults {
         "android.hardware.graphics.composer3-command-buffer-latest",
         "frameworks-native-trace-packet-pbzero-cc-protos",
         "libsurfaceflinger_backend_headers",
+        "libsurfaceflinger_rs_headers",
     ],
 }
 

@@ -79,6 +79,7 @@ cc_defaults {
     static_libs: [
         "libattestation",
         "libgui_window_info_static",
+        "libinputflinger_hotpath_rs",
         "libperfetto_client_experimental",
     ],
     target: {
@@ -92,6 +93,7 @@ cc_defaults {
         "frameworks-native-tracing-winscope-pbzero-cc-protos",
         "libinputdispatcher_headers",
         "libinputflinger_headers",
+        "libinputflinger_hotpath_rs_headers",
     ],
 }
 

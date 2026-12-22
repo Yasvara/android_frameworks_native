@@ -38,40 +38,74 @@ static const std::array<int32_t, HISTOGRAM_SIZE> histogramConfig =
          86,  90,  94,  98,  102, 106, 110, 114, 118, 122, 126, 130, 134, 138, 142, 146, 150,
          200, 250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850, 900, 950, 1000};
 
-void TimeStatsHelper::Histogram::insert(int32_t delta) {
-    if (delta < 0) return;
-    // std::lower_bound won't work on out of range values
-    if (delta > histogramConfig[HISTOGRAM_SIZE - 1]) {
-        hist[histogramConfig[HISTOGRAM_SIZE - 1]]++;
-        return;
+TimeStatsHelper::Histogram::Histogram() : mHist(sf_rs_hist_new()) {}
+
+TimeStatsHelper::Histogram::~Histogram() {
+    sf_rs_hist_free(mHist);
+}
+
+TimeStatsHelper::Histogram::Histogram(const Histogram& other)
+      : mHist(other.mHist ? sf_rs_hist_clone(other.mHist) : sf_rs_hist_new()) {}
+
+TimeStatsHelper::Histogram& TimeStatsHelper::Histogram::operator=(const Histogram& other) {
+    if (this != &other) {
+        sf_rs_hist_free(mHist);
+        mHist = other.mHist ? sf_rs_hist_clone(other.mHist) : sf_rs_hist_new();
     }
-    auto iter = std::lower_bound(histogramConfig.begin(), histogramConfig.end(), delta);
-    hist[*iter]++;
+    return *this;
+}
+
+TimeStatsHelper::Histogram::Histogram(Histogram&& other) noexcept : mHist(other.mHist) {
+    other.mHist = nullptr;
+}
+
+TimeStatsHelper::Histogram& TimeStatsHelper::Histogram::operator=(Histogram&& other) noexcept {
+    if (this != &other) {
+        sf_rs_hist_free(mHist);
+        mHist = other.mHist;
+        other.mHist = nullptr;
+    }
+    return *this;
+}
+
+void TimeStatsHelper::Histogram::insert(int32_t delta) {
+    if (!mHist) {
+        mHist = sf_rs_hist_new();
+    }
+    sf_rs_hist_insert(mHist, delta);
 }
 
 int64_t TimeStatsHelper::Histogram::totalTime() const {
-    int64_t ret = 0;
-    for (const auto& ele : hist) {
-        ret += ele.first * ele.second;
-    }
-    return ret;
+    return sf_rs_hist_total_time(mHist);
+}
+
+int64_t TimeStatsHelper::Histogram::totalCount() const {
+    return sf_rs_hist_total_count(mHist);
 }
 
 float TimeStatsHelper::Histogram::averageTime() const {
-    int64_t ret = 0;
-    int64_t count = 0;
-    for (const auto& ele : hist) {
-        count += ele.second;
-        ret += ele.first * ele.second;
-    }
-    return static_cast<float>(ret) / count;
+    return sf_rs_hist_average_time(mHist);
+}
+
+void TimeStatsHelper::Histogram::clear() {
+    sf_rs_hist_clear(mHist);
+}
+
+int32_t TimeStatsHelper::Histogram::getCount(int32_t bucketMs) const {
+    return sf_rs_hist_get_count(mHist, bucketMs);
+}
+
+size_t TimeStatsHelper::Histogram::exportSorted(SfHistBucket* out, size_t maxLen,
+                                                bool sortByCountDesc) const {
+    return sf_rs_hist_export_sorted(mHist, out, maxLen, sortByCountDesc);
 }
 
 std::string TimeStatsHelper::Histogram::toString() const {
     std::string result;
+    result.reserve(HISTOGRAM_SIZE * 8);
     for (int32_t i = 0; i < HISTOGRAM_SIZE; ++i) {
         int32_t bucket = histogramConfig[i];
-        int32_t count = (hist.count(bucket) == 0) ? 0 : hist.at(bucket);
+        int32_t count = sf_rs_hist_get_count(mHist, bucket);
         StringAppendF(&result, "%dms=%d ", bucket, count);
     }
     result.back() = '\n';
@@ -201,10 +235,12 @@ SFTimeStatsLayerProto TimeStatsHelper::TimeStatsLayer::toProto() const {
     for (const auto& ele : deltas) {
         SFTimeStatsDeltaProto* deltaProto = layerProto.add_deltas();
         deltaProto->set_delta_name(ele.first);
-        for (const auto& histEle : ele.second.hist) {
+        SfHistBucket buckets[HISTOGRAM_SIZE];
+        const size_t n = ele.second.exportSorted(buckets, HISTOGRAM_SIZE, false);
+        for (size_t i = 0; i < n; ++i) {
             SFTimeStatsHistogramBucketProto* histProto = deltaProto->add_histograms();
-            histProto->set_time_millis(histEle.first);
-            histProto->set_frame_count(histEle.second);
+            histProto->set_time_millis(buckets[i].ms);
+            histProto->set_frame_count(buckets[i].count);
         }
     }
     return layerProto;
@@ -226,20 +262,24 @@ SFTimeStatsGlobalProto TimeStatsHelper::TimeStatsGlobal::toProto(
         configProto->set_fps(ele.first);
         configBucketProto->set_duration_millis(ns2ms(ele.second));
     }
-    for (const auto& histEle : presentToPresentLegacy.hist) {
+    SfHistBucket buckets[HISTOGRAM_SIZE];
+    for (size_t i = 0, n = presentToPresentLegacy.exportSorted(buckets, HISTOGRAM_SIZE, false);
+         i < n; ++i) {
         SFTimeStatsHistogramBucketProto* histProto = globalProto.add_present_to_present();
-        histProto->set_time_millis(histEle.first);
-        histProto->set_frame_count(histEle.second);
+        histProto->set_time_millis(buckets[i].ms);
+        histProto->set_frame_count(buckets[i].count);
     }
-    for (const auto& histEle : frameDurationLegacy.hist) {
+    for (size_t i = 0, n = frameDurationLegacy.exportSorted(buckets, HISTOGRAM_SIZE, false);
+         i < n; ++i) {
         SFTimeStatsHistogramBucketProto* histProto = globalProto.add_frame_duration();
-        histProto->set_time_millis(histEle.first);
-        histProto->set_frame_count(histEle.second);
+        histProto->set_time_millis(buckets[i].ms);
+        histProto->set_frame_count(buckets[i].count);
     }
-    for (const auto& histEle : renderEngineTimingLegacy.hist) {
+    for (size_t i = 0, n = renderEngineTimingLegacy.exportSorted(buckets, HISTOGRAM_SIZE, false);
+         i < n; ++i) {
         SFTimeStatsHistogramBucketProto* histProto = globalProto.add_render_engine_timing();
-        histProto->set_time_millis(histEle.first);
-        histProto->set_frame_count(histEle.second);
+        histProto->set_time_millis(buckets[i].ms);
+        histProto->set_frame_count(buckets[i].count);
     }
     const auto dumpStats = generateDumpStats(maxLayers);
     for (const auto& ele : dumpStats) {

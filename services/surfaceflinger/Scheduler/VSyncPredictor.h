@@ -24,6 +24,7 @@
 #include <android-base/stringprintf.h>
 #include <android-base/thread_annotations.h>
 #include <ftl/enum.h>
+#include <ftl/small_vector.h>
 #include <scheduler/FrameTime.h>
 #include <scheduler/TimeKeeper.h>
 #include <ui/DisplayId.h>
@@ -128,8 +129,10 @@ private:
 
     class VsyncTimeline {
     public:
+        using FrameRateOverrideMap = ftl::SmallVector<std::pair<uid_t, Fps>, 8>;
+
         VsyncTimeline(TimePoint knownVsync, Period idealPeriod, std::optional<Fps> renderRateOpt,
-                      std::unordered_map<uid_t, Fps> frameRateOverrides);
+                      FrameRateOverrideMap frameRateOverrides);
         std::optional<TimePoint> nextAnticipatedVSyncTimeFrom(
                 Model model, std::optional<Period> minFramePeriodOpt, nsecs_t vsyncTime,
                 MissedVsync lastMissedVsync, std::optional<nsecs_t> lastVsyncOpt = {});
@@ -139,10 +142,10 @@ private:
         bool isVsyncValid(Model model, nsecs_t vsync, uid_t uid);
         void shiftVsyncSequence(Duration phase, Period minFramePeriod);
         void setRenderRate(std::optional<Fps> renderRateOpt) { mRenderRateOpt = renderRateOpt; }
-        void setFrameRateOverrides(std::unordered_map<uid_t, Fps> frameRateOverrides) {
+        void setFrameRateOverrides(FrameRateOverrideMap frameRateOverrides) {
             mFrameRateOverrides = std::move(frameRateOverrides);
         }
-        const std::unordered_map<uid_t, Fps>& getFrameRateOverrides() const {
+        const FrameRateOverrideMap& getFrameRateOverrides() const {
             return mFrameRateOverrides;
         }
 
@@ -158,11 +161,11 @@ private:
         VsyncSequence getVsyncSequenceLocked(Model, nsecs_t vsync);
         std::optional<VsyncSequence> makeVsyncSequence(TimePoint knownVsync);
         int64_t getFreezeSequencePhase(Model, nsecs_t vsync,
-                                       const std::unordered_map<uid_t, Fps>& overrides);
+                                       const FrameRateOverrideMap& overrides);
 
         const Period mIdealPeriod = Duration::fromNs(0);
         std::optional<Fps> mRenderRateOpt;
-        std::unordered_map<uid_t, Fps> mFrameRateOverrides;
+        FrameRateOverrideMap mFrameRateOverrides;
         std::optional<TimePoint> mValidUntil;
         std::optional<VsyncSequence> mLastVsyncSequence;
     };

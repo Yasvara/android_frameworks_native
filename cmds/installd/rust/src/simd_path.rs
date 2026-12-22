@@ -137,13 +137,171 @@ pub fn validate_package_name(bytes: &[u8]) -> bool {
     true
 }
 
+/// Fast AArch64 NEON 16-byte NUL byte finder (ideal for `getdents64` `d_name` parsing).
+#[inline]
+pub fn find_nul_neon(bytes: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let len = bytes.len();
+        let mut i = 0usize;
+        unsafe {
+            let v_nul = vdupq_n_u8(0);
+            while i + 16 <= len {
+                let chunk = vld1q_u8(bytes.as_ptr().add(i));
+                let eq = vceqq_u8(chunk, v_nul);
+                let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
+                let mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+                if mask != 0 {
+                    return Some(i + ((mask.trailing_zeros() as usize) >> 2));
+                }
+                i += 16;
+            }
+        }
+        while i < len {
+            if bytes[i] == 0 {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        bytes.iter().position(|&b| b == 0)
+    }
+}
+
+/// Fast AArch64 NEON filename validator (non-empty, not `.` or `..`, no `'/'` or `'\0'`).
+#[inline]
+pub fn is_valid_filename_fast(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len == 0 || bytes == b"." || bytes == b".." {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let mut i = 0usize;
+        unsafe {
+            let v_slash = vdupq_n_u8(b'/');
+            let v_nul = vdupq_n_u8(0);
+            while i + 16 <= len {
+                let chunk = vld1q_u8(bytes.as_ptr().add(i));
+                let bad = vorrq_u8(vceqq_u8(chunk, v_slash), vceqq_u8(chunk, v_nul));
+                if vmaxvq_u8(bad) != 0 {
+                    return false;
+                }
+                i += 16;
+            }
+        }
+        while i < len {
+            let b = bytes[i];
+            if b == b'/' || b == 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        !bytes.iter().any(|&b| b == b'/' || b == 0)
+    }
+}
+
+/// Zero-allocation AArch64 NEON validator for Binder path arguments:
+/// non-empty, starts with `'/'`, no `'\0'` or `'\n'`, and no `/../` or trailing `/..` traversal.
+#[inline]
+pub fn is_valid_path_arg_fast(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len == 0 || bytes[0] != b'/' {
+        return false;
+    }
+    #[inline(always)]
+    fn is_dotdot_at(bytes: &[u8], i: usize) -> bool {
+        i > 0
+            && bytes[i - 1] == b'/'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'.'
+            && (i + 2 == bytes.len() || bytes[i + 2] == b'/')
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let mut i = 0usize;
+        unsafe {
+            let v_nul = vdupq_n_u8(0);
+            let v_nl = vdupq_n_u8(b'\n');
+            let v_dot = vdupq_n_u8(b'.');
+            while i + 16 <= len {
+                let chunk = vld1q_u8(bytes.as_ptr().add(i));
+                let bad = vorrq_u8(vceqq_u8(chunk, v_nul), vceqq_u8(chunk, v_nl));
+                if vmaxvq_u8(bad) != 0 {
+                    return false;
+                }
+                let eq_dot = vceqq_u8(chunk, v_dot);
+                if vmaxvq_u8(eq_dot) != 0 {
+                    for j in i..i + 16 {
+                        if bytes[j] == b'.' && is_dotdot_at(bytes, j) {
+                            return false;
+                        }
+                    }
+                }
+                i += 16;
+            }
+        }
+        while i < len {
+            let b = bytes[i];
+            if b == 0 || b == b'\n' {
+                return false;
+            }
+            if b == b'.' && is_dotdot_at(bytes, i) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == 0 || b == b'\n' {
+                return false;
+            }
+            if b == b'.' && is_dotdot_at(bytes, i) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Check that a path contains no `..`, `.` traversal segments or `//` double slashes.
+/// Uses AArch64 NEON 16-byte slash scanning (`vceqq_u8` + `vshrn_n_u16` + `ctz >> 2`).
 fn has_no_traversal(bytes: &[u8]) -> bool {
     let mut i = 0usize;
     let len = bytes.len();
     while i < len {
         // Find next '/'
         let start = i;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use core::arch::aarch64::*;
+            let v_slash = vdupq_n_u8(b'/');
+            while i + 16 <= len {
+                let chunk = vld1q_u8(bytes.as_ptr().add(i));
+                let eq = vceqq_u8(chunk, v_slash);
+                let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
+                let mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+                if mask != 0 {
+                    i += (mask.trailing_zeros() as usize) >> 2;
+                    break;
+                }
+                i += 16;
+            }
+        }
         while i < len && bytes[i] != b'/' {
             i += 1;
         }
@@ -363,5 +521,27 @@ mod tests {
         let h3 = hash_path(b"/data/user/0/com.yasvara.settings/files");
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn test_neon_filename_path_and_nul() {
+        assert_eq!(find_nul_neon(b"abcdefghijklmnop\0tail"), Some(16));
+        assert_eq!(find_nul_neon(b"abc\0def"), Some(3));
+        assert_eq!(find_nul_neon(b"no_nul_anywhere_at_all_123456"), None);
+
+        assert!(is_valid_filename_fast(b"com.yasvara.super_long_package_name"));
+        assert!(!is_valid_filename_fast(b""));
+        assert!(!is_valid_filename_fast(b"."));
+        assert!(!is_valid_filename_fast(b".."));
+        assert!(!is_valid_filename_fast(b"very_long_filename_with/slash"));
+        assert!(!is_valid_filename_fast(b"very_long_filename_with\0nul"));
+
+        assert!(is_valid_path_arg_fast(b"/data/user/0/com.yasvara.settings/files"));
+        assert!(is_valid_path_arg_fast(b"/data/user/0/com.yasvara.settings/a..b"));
+        assert!(!is_valid_path_arg_fast(b"relative/path"));
+        assert!(!is_valid_path_arg_fast(b"/data/user/0/../evil"));
+        assert!(!is_valid_path_arg_fast(b"/data/user/0/.."));
+        assert!(!is_valid_path_arg_fast(b"/data/user/0/bad\npath"));
+        assert!(!is_valid_path_arg_fast(b"/data/user/0/bad\0path"));
     }
 }

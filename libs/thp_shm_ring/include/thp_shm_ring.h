@@ -44,12 +44,13 @@
  * ABI Constants (MUST match src/lib.rs byte-for-byte)
  * ========================================================================= */
 
-#define THP_SHM_MAGIC       0x54485053u /* "THPS" */
-#define THP_SHM_VERSION     1u
-#define THP_SHM_CAP         512u
-#define THP_SHM_MASK        511u
-#define THP_SHM_MAX_POINTS  10u
-#define THP_SHM_MMAP_BYTES  200704u     /* 49 * 4096 bytes */
+#define THP_SHM_MAGIC           0x54485053u /* "THPS" */
+#define THP_SHM_VERSION         1u
+#define THP_SHM_CAP             2048u
+#define THP_SHM_MASK            2047u
+#define THP_SHM_URGENT_RESERVE  64u
+#define THP_SHM_MAX_POINTS      10u
+#define THP_SHM_MMAP_BYTES      790528u     /* 193 * 4096 bytes */
 
 /* ThpShmPoint::action */
 #define THP_SHM_ACTION_NONE   0u
@@ -160,7 +161,7 @@ struct THP_SHM_ALIGNAS(64) ThpShmRing {
 THP_SHM_STATIC_ASSERT(sizeof(struct ThpShmPoint) == 32, "ThpShmPoint must be 32 bytes");
 THP_SHM_STATIC_ASSERT(sizeof(struct ThpShmSlot) == 384, "ThpShmSlot must be 384 bytes");
 THP_SHM_STATIC_ASSERT(sizeof(struct ThpShmHeader) == 192, "ThpShmHeader must be 192 bytes");
-THP_SHM_STATIC_ASSERT(sizeof(struct ThpShmRing) == 196800, "ThpShmRing must be 196800 bytes");
+THP_SHM_STATIC_ASSERT(sizeof(struct ThpShmRing) == 786624, "ThpShmRing must be 786624 bytes");
 THP_SHM_STATIC_ASSERT(sizeof(struct ThpShmRing) <= THP_SHM_MMAP_BYTES,
                       "ThpShmRing must fit within THP_SHM_MMAP_BYTES");
 
@@ -283,7 +284,10 @@ THP_SHM_INLINE bool thp_shm_ring_try_push(struct ThpShmRing* ring, uint64_t ts_n
 
     const uint64_t w = thp_shm_load_u64_relaxed(&ring->header.write_seq);
     const uint64_t r = thp_shm_load_u64_acquire(&ring->header.read_seq);
-    if ((w - r) >= (uint64_t)THP_SHM_CAP) {
+    const uint64_t limit = ((flags & THP_SHM_SLOT_FLAG_URGENT_EDGE) != 0u)
+                                   ? (uint64_t)THP_SHM_CAP
+                                   : (uint64_t)(THP_SHM_CAP - THP_SHM_URGENT_RESERVE);
+    if ((w - r) >= limit) {
         const uint64_t drops = thp_shm_load_u64_relaxed(&ring->header.drop_count);
         thp_shm_store_u64_relaxed(&ring->header.drop_count, drops + 1u);
         return false;

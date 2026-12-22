@@ -13,12 +13,28 @@
 // limitations under the License.
 
 package {
-    // See: http://go/android-license-faq
-    // A large-scale-change added 'default_applicable_licenses' to import
-    // all of the 'license_kinds' from "frameworks_native_license"
-    // to get the below license kinds:
-    //   SPDX-license-identifier-Apache-2.0
     default_applicable_licenses: ["frameworks_native_license"],
+}
+
+rust_ffi_static {
+    name: "libmemtrackproxy_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "memtrackproxy_rs",
+    edition: "2021",
+    srcs: ["rust/src/lib.rs"],
+    rustlibs: [
+        "libyasvara_hw",
+    ],
+    features: [
+        "yasvara_hw",
+    ],
+}
+
+rust_test_host {
+    name: "libmemtrackproxy_rs_test",
+    crate_name: "memtrackproxy_rs_test",
+    edition: "2021",
+    srcs: ["rust/src/lib.rs"],
 }
 
 cc_library_shared {
@@ -33,6 +49,9 @@ cc_library_shared {
         "libutils",
         "android.hardware.memtrack-V1-ndk",
     ],
+    whole_static_libs: [
+        "libmemtrackproxy_rs",
+    ],
     srcs: [
         "MemtrackProxy.cpp",
     ],
@@ -41,6 +60,7 @@ cc_library_shared {
     ],
     local_include_dirs: [
         "include/memtrackproxy",
+        "rust/include",
     ],
     export_shared_lib_headers: [
         "android.hardware.memtrack-V1-ndk",

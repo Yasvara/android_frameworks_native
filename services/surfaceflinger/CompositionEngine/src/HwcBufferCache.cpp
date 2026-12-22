@@ -21,20 +21,21 @@
 
 namespace android::compositionengine::impl {
 
-HwcBufferCache::HwcBufferCache() {
-    for (uint32_t i = kMaxLayerBufferCount; i-- > 0;) {
-        mFreeSlots.push(i);
-    }
+HwcBufferCache::HwcBufferCache() : mSlotCache(sf_rs_hwc_slot_cache_new(kMaxLayerBufferCount)) {}
+
+HwcBufferCache::~HwcBufferCache() {
+    sf_rs_hwc_slot_cache_free(mSlotCache);
 }
 
 HwcSlotAndBuffer HwcBufferCache::getHwcSlotAndBuffer(const sp<GraphicBuffer>& buffer) {
-    if (auto i = mCacheByBufferId.find(buffer->getId()); i != mCacheByBufferId.end()) {
-        Cache& cache = i->second;
-        // mark this cache slot as more recently used so it won't get evicted anytime soon
-        cache.lruCounter = mLeastRecentlyUsedCounter++;
-        return {cache.slot, nullptr};
+    const SfHwcSlotResult res = sf_rs_hwc_slot_cache_get_or_insert(mSlotCache, buffer->getId());
+    if (!res.requires_refresh) {
+        return {res.slot, nullptr};
     }
-    return {cache(buffer), buffer};
+    if (res.slot < kMaxLayerBufferCount) {
+        mBuffers[res.slot] = buffer;
+    }
+    return {res.slot, buffer};
 }
 
 HwcSlotAndBuffer HwcBufferCache::getOverrideHwcSlotAndBuffer(const sp<GraphicBuffer>& buffer) {
@@ -46,10 +47,11 @@ HwcSlotAndBuffer HwcBufferCache::getOverrideHwcSlotAndBuffer(const sp<GraphicBuf
 }
 
 uint32_t HwcBufferCache::uncache(uint64_t bufferId) {
-    if (auto i = mCacheByBufferId.find(bufferId); i != mCacheByBufferId.end()) {
-        uint32_t slot = i->second.slot;
-        mCacheByBufferId.erase(i);
-        mFreeSlots.push(slot);
+    const uint32_t slot = sf_rs_hwc_slot_cache_remove(mSlotCache, bufferId);
+    if (slot != UINT32_MAX) {
+        if (slot < kMaxLayerBufferCount) {
+            mBuffers[slot] = nullptr;
+        }
         return slot;
     }
     if (mLastOverrideBuffer && bufferId == mLastOverrideBuffer->getId()) {
@@ -57,34 +59,6 @@ uint32_t HwcBufferCache::uncache(uint64_t bufferId) {
         return kOverrideBufferSlot;
     }
     return UINT32_MAX;
-}
-
-uint32_t HwcBufferCache::cache(const sp<GraphicBuffer>& buffer) {
-    Cache cache;
-    cache.slot = getLeastRecentlyUsedSlot();
-    cache.lruCounter = mLeastRecentlyUsedCounter++;
-    cache.buffer = buffer;
-    mCacheByBufferId.emplace(buffer->getId(), cache);
-    return cache.slot;
-}
-
-uint32_t HwcBufferCache::getLeastRecentlyUsedSlot() {
-    if (mFreeSlots.empty()) {
-        assert(!mCacheByBufferId.empty());
-        // evict the least recently used cache entry
-        auto cacheToErase = mCacheByBufferId.begin();
-        for (auto i = cacheToErase; i != mCacheByBufferId.end(); ++i) {
-            if (i->second.lruCounter < cacheToErase->second.lruCounter) {
-                cacheToErase = i;
-            }
-        }
-        uint32_t slot = cacheToErase->second.slot;
-        mCacheByBufferId.erase(cacheToErase);
-        mFreeSlots.push(slot);
-    }
-    uint32_t slot = mFreeSlots.top();
-    mFreeSlots.pop();
-    return slot;
 }
 
 } // namespace android::compositionengine::impl

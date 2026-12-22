@@ -25,6 +25,11 @@
 #include "InputJankTracker.h"
 #include "InputTransport.h"
 
+extern "C" {
+struct InputConsumeTimeMap;
+struct InputSeqChainTable;
+}
+
 namespace android {
 
 /*
@@ -245,22 +250,9 @@ private:
     };
     std::vector<TouchState> mTouchStates;
 
-    // Chain of batched sequence numbers.  When multiple input messages are combined into
-    // a batch, we append a record here that associates the last sequence number in the
-    // batch with the previous one.  When the finished signal is sent, we traverse the
-    // chain to individually finish all input messages that were part of the batch.
-    struct SeqChain {
-        uint32_t seq;   // sequence number of batched input message
-        uint32_t chain; // sequence number of previous batched input message
-    };
-    std::vector<SeqChain> mSeqChains;
-
-    // The time at which each event with the sequence number 'seq' was consumed.
-    // This data is provided in 'finishInputEvent' so that the receiving end can measure the latency
-    // This collection is populated when the event is received, and the entries are erased when the
-    // events are finished. It should not grow infinitely because if an event is not ack'd, ANR
-    // will be raised for that connection, and no further events will be posted to that channel.
-    std::unordered_map<uint32_t /*seq*/, nsecs_t /*consumeTime*/> mConsumeTimes;
+    // Flat NEON128 Rust tables (zero per-event heap node allocations or O(N^2) vector shifts).
+    InputSeqChainTable* mSeqChains;
+    InputConsumeTimeMap* mConsumeTimes;
 
     // Tracks jank for pointer input events consumed on this channel.
     InputJankTracker mJankTracker;

@@ -405,6 +405,12 @@ void AccumulatingVelocityTrackerStrategy::addMovement(nsecs_t eventTime, int32_t
         // We only compare against the last value, as it is likely that addMovement is called
         // in chronological order as events occur.
         movements.popBack();
+    } else if (size >= 2 && (eventTime - movements[size - 2].eventTime) < 500000) {
+        // High-rate touch streams (4K/8K/16K Hz) would fill the fixed HISTORY_SIZE=20
+        // ring buffer in 1.2-4.7 ms, collapsing velocity estimation and causing FP
+        // cancellation. Keep at least 0.5 ms spacing between stored ring entries by
+        // updating the newest slot in place so HISTORY_SIZE always spans >= 10 ms.
+        movements.popBack();
     }
 
     movements.pushBack({eventTime, position});
@@ -605,21 +611,21 @@ std::optional<float> LeastSquaresVelocityTrackerStrategy::solveUnweightedLeastSq
     // Solving y = a*x^2 + b*x + c, where
     //      - "x" is age (i.e. duration since latest movement) of the movemnets
     //      - "y" is positions of the movements.
-    float sxi = 0, sxiyi = 0, syi = 0, sxi2 = 0, sxi3 = 0, sxi2yi = 0, sxi4 = 0;
+    double sxi = 0, sxiyi = 0, syi = 0, sxi2 = 0, sxi3 = 0, sxi2yi = 0, sxi4 = 0;
 
     const size_t count = movements.size();
     const Movement& newestMovement = movements[count - 1];
     for (size_t i = 0; i < count; i++) {
         const Movement& movement = movements[i];
         nsecs_t age = newestMovement.eventTime - movement.eventTime;
-        float xi = -age * SECONDS_PER_NANO;
-        float yi = movement.position;
+        double xi = -static_cast<double>(age) * 1e-9;
+        double yi = static_cast<double>(movement.position);
 
-        float xi2 = xi*xi;
-        float xi3 = xi2*xi;
-        float xi4 = xi3*xi;
-        float xiyi = xi*yi;
-        float xi2yi = xi2*yi;
+        double xi2 = xi*xi;
+        double xi3 = xi2*xi;
+        double xi4 = xi3*xi;
+        double xiyi = xi*yi;
+        double xi2yi = xi2*yi;
 
         sxi += xi;
         sxi2 += xi2;
@@ -630,14 +636,14 @@ std::optional<float> LeastSquaresVelocityTrackerStrategy::solveUnweightedLeastSq
         sxi4 += xi4;
     }
 
-    float Sxx = sxi2 - sxi*sxi / count;
-    float Sxy = sxiyi - sxi*syi / count;
-    float Sxx2 = sxi3 - sxi*sxi2 / count;
-    float Sx2y = sxi2yi - sxi2*syi / count;
-    float Sx2x2 = sxi4 - sxi2*sxi2 / count;
+    double Sxx = sxi2 - sxi*sxi / count;
+    double Sxy = sxiyi - sxi*syi / count;
+    double Sxx2 = sxi3 - sxi*sxi2 / count;
+    double Sx2y = sxi2yi - sxi2*syi / count;
+    double Sx2x2 = sxi4 - sxi2*sxi2 / count;
 
-    float denominator = Sxx*Sx2x2 - Sxx2*Sxx2;
-    if (denominator == 0) {
+    double denominator = Sxx*Sx2x2 - Sxx2*Sxx2;
+    if (denominator == 0.0) {
         ALOGW("division by 0 when computing velocity, Sxx=%f, Sx2x2=%f, Sxx2=%f", Sxx, Sx2x2, Sxx2);
         return std::nullopt;
     }

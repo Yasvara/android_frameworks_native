@@ -312,7 +312,8 @@ VSyncDispatchTimerQueue::VSyncDispatchTimerQueue(std::unique_ptr<TimeKeeper> tk,
         mTracker(std::move(tracker)),
         mTimerSlack(timerSlack),
         mMinVsyncDistance(minVsyncDistance),
-        mRecomputeVsyncBeforeDispatch(recomputeVsyncBeforeDispatch) {}
+        mRecomputeVsyncBeforeDispatch(recomputeVsyncBeforeDispatch),
+        mTimerCallback([this]() { timerCallback(); }) {}
 
 VSyncDispatchTimerQueue::~VSyncDispatchTimerQueue() {
     std::lock_guard lock(mMutex);
@@ -331,8 +332,7 @@ void VSyncDispatchTimerQueue::cancelTimer() {
 
 void VSyncDispatchTimerQueue::setTimer(nsecs_t targetTime, nsecs_t /*now*/) {
     mIntendedWakeupTime = targetTime;
-    mTimeKeeper->alarmAt(std::bind(&VSyncDispatchTimerQueue::timerCallback, this),
-                         mIntendedWakeupTime);
+    mTimeKeeper->alarmAt(mTimerCallback, mIntendedWakeupTime);
     mLastTimerSchedule = mTimeKeeper->now();
 }
 
@@ -343,31 +343,28 @@ void VSyncDispatchTimerQueue::rearmTimer(nsecs_t now) {
 void VSyncDispatchTimerQueue::rearmTimerSkippingUpdateFor(
         nsecs_t now, CallbackMap::const_iterator skipUpdateIt) {
     SFTRACE_CALL();
-    std::optional<nsecs_t> min;
-    std::optional<nsecs_t> targetVsync;
-    std::optional<std::string_view> nextWakeupName;
+    nsecs_t minWakeup = kInvalidTime;
     for (auto it = mCallbacks.cbegin(); it != mCallbacks.cend(); ++it) {
         auto& callback = it->second;
-        if (!callback->wakeupTime() && !callback->hasPendingWorkloadUpdate()) {
+        auto wakeupTime = callback->wakeupTime();
+        if (!wakeupTime && !callback->hasPendingWorkloadUpdate()) {
             continue;
         }
 
         if (it != skipUpdateIt) {
             callback->update(*mTracker, now);
+            wakeupTime = callback->wakeupTime();
         }
 
         traceEntry(*callback, now);
 
-        const auto wakeupTime = *callback->wakeupTime();
-        if (!min || *min > wakeupTime) {
-            nextWakeupName = callback->name();
-            min = wakeupTime;
-            targetVsync = callback->targetVsync();
+        if (wakeupTime && *wakeupTime < minWakeup) {
+            minWakeup = *wakeupTime;
         }
     }
 
-    if (min && min < mIntendedWakeupTime) {
-        setTimer(*min, now);
+    if (minWakeup < mIntendedWakeupTime) {
+        setTimer(minWakeup, now);
     } else {
         SFTRACE_NAME("cancel timer");
         cancelTimer();
@@ -382,7 +379,10 @@ void VSyncDispatchTimerQueue::timerCallback() {
         nsecs_t wakeupTimestamp;
         nsecs_t deadlineTimestamp;
     };
-    std::vector<Invocation> invocations;
+    // Zero-alloc fast path for the common <=5 registered callbacks.
+    std::array<Invocation, kInlineCallbackCapacity> inlineInvocations;
+    size_t inlineCount = 0;
+    std::vector<Invocation> overflowInvocations;
     {
         std::lock_guard lock(mMutex);
         if (!mRunning) {
@@ -391,6 +391,8 @@ void VSyncDispatchTimerQueue::timerCallback() {
         }
         auto const now = mTimeKeeper->now();
         mLastTimerCallback = now;
+        const auto lagAllowance = std::max(now - mIntendedWakeupTime, static_cast<nsecs_t>(0));
+        const nsecs_t fireThreshold = mIntendedWakeupTime + mTimerSlack + lagAllowance;
         for (auto it = mCallbacks.begin(); it != mCallbacks.end(); it++) {
             auto& callback = it->second;
             auto const wakeupTime = callback->wakeupTime();
@@ -401,8 +403,7 @@ void VSyncDispatchTimerQueue::timerCallback() {
             traceEntry(*callback, now);
 
             auto const readyTime = callback->readyTime();
-            auto const lagAllowance = std::max(now - mIntendedWakeupTime, static_cast<nsecs_t>(0));
-            if (*wakeupTime < mIntendedWakeupTime + mTimerSlack + lagAllowance) {
+            if (*wakeupTime < fireThreshold) {
                 // Presence of wakeupTime (checked above) guarantees these have values.
                 const nsecs_t oldVsync = *callback->targetVsync();
                 const nsecs_t oldDeadline = *readyTime;
@@ -433,8 +434,13 @@ void VSyncDispatchTimerQueue::timerCallback() {
                 }
 
                 callback->executing(vsyncTimestamp);
-                invocations.emplace_back(
-                        Invocation{callback, vsyncTimestamp, *wakeupTime, deadlineTimestamp});
+                if (inlineCount < inlineInvocations.size()) {
+                    inlineInvocations[inlineCount++] =
+                            Invocation{callback, vsyncTimestamp, *wakeupTime, deadlineTimestamp};
+                } else {
+                    overflowInvocations.emplace_back(
+                            Invocation{callback, vsyncTimestamp, *wakeupTime, deadlineTimestamp});
+                }
             }
         }
 
@@ -442,11 +448,20 @@ void VSyncDispatchTimerQueue::timerCallback() {
         rearmTimer(mTimeKeeper->now());
     }
 
-    for (auto const& invocation : invocations) {
-        ftl::Concat trace(ftl::truncated<5>(invocation.callback->name()));
-        SFTRACE_FORMAT("%s: %s", __func__, trace.c_str());
+    const auto dispatchOne = [](Invocation& invocation) {
+        if (CC_UNLIKELY(SFTRACE_ENABLED())) {
+            ftl::Concat trace(ftl::truncated<5>(invocation.callback->name()));
+            SFTRACE_FORMAT("%s: %s", "timerCallback", trace.c_str());
+        }
         invocation.callback->callback(invocation.vsyncTimestamp, invocation.wakeupTimestamp,
                                       invocation.deadlineTimestamp);
+        invocation.callback.reset();
+    };
+    for (size_t i = 0; i < inlineCount; ++i) {
+        dispatchOne(inlineInvocations[i]);
+    }
+    for (auto& invocation : overflowInvocations) {
+        dispatchOne(invocation);
     }
 }
 
@@ -480,15 +495,15 @@ void VSyncDispatchTimerQueue::unregisterCallback(CallbackToken token) {
 std::optional<ScheduleResult> VSyncDispatchTimerQueue::schedule(CallbackToken token,
                                                                 ScheduleTiming scheduleTiming) {
     std::lock_guard lock(mMutex);
-    return scheduleLocked(token, scheduleTiming);
-}
-
-std::optional<ScheduleResult> VSyncDispatchTimerQueue::scheduleLocked(
-        CallbackToken token, ScheduleTiming scheduleTiming) {
     auto it = mCallbacks.find(token);
     if (it == mCallbacks.end()) {
         return {};
     }
+    return scheduleLocked(it, scheduleTiming);
+}
+
+std::optional<ScheduleResult> VSyncDispatchTimerQueue::scheduleLocked(
+        CallbackMap::iterator it, ScheduleTiming scheduleTiming) {
     auto& callback = it->second;
     auto const now = mTimeKeeper->now();
 
@@ -501,7 +516,8 @@ std::optional<ScheduleResult> VSyncDispatchTimerQueue::scheduleLocked(
 
     const auto result = callback->schedule(scheduleTiming, *mTracker, now);
 
-    if (callback->wakeupTime() < mIntendedWakeupTime - mTimerSlack) {
+    const auto wakeupTime = callback->wakeupTime();
+    if (wakeupTime && *wakeupTime < mIntendedWakeupTime - mTimerSlack) {
         rearmTimerSkippingUpdateFor(now, it);
     }
 
@@ -521,7 +537,7 @@ std::optional<ScheduleResult> VSyncDispatchTimerQueue::update(CallbackToken toke
         return {};
     }
 
-    return scheduleLocked(token, scheduleTiming);
+    return scheduleLocked(it, scheduleTiming);
 }
 
 CancelResult VSyncDispatchTimerQueue::cancel(CallbackToken token) {

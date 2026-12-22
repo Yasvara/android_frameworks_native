@@ -228,8 +228,7 @@ bool Timer::dispatch() {
 }
 
 void Timer::setDebugState(DebugState state) {
-    std::lock_guard lock(mMutex);
-    mDebugState = state;
+    mDebugState.store(state, std::memory_order_relaxed);
 }
 
 void Timer::setCallback(std::function<void()>&& callback) {
@@ -238,9 +237,8 @@ void Timer::setCallback(std::function<void()>&& callback) {
 }
 
 void Timer::dump(std::string& result) const {
-    std::lock_guard lock(mMutex);
     result.append("\t\tDebugState: ");
-    result.append(ftl::enum_string(mDebugState));
+    result.append(ftl::enum_string(mDebugState.load(std::memory_order_relaxed)));
     result.push_back('\n');
 }
 

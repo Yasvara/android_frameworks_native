@@ -45,6 +45,7 @@
 #include "../QueuedTransactionState.h"
 #include "../TimeStats/TimeStats.h"
 #include "PowerAdvisor/CompositionDataWrapper.h"
+#include <surfaceflinger_rs.h>
 
 namespace android::scheduler {
 
@@ -548,8 +549,11 @@ namespace impl {
 
 class TokenManager : public android::scheduler::TokenManager {
 public:
-    TokenManager() : mCurrentToken(FrameTimelineInfo::INVALID_VSYNC_ID + 1) {}
-    ~TokenManager() = default;
+    TokenManager() : mRing(sf_rs_token_ring_new()) {}
+    ~TokenManager() override { sf_rs_token_ring_free(mRing); }
+
+    TokenManager(const TokenManager&) = delete;
+    TokenManager& operator=(const TokenManager&) = delete;
 
     int64_t generateTokenForPredictions(TimelineItem&& predictions) override;
     std::optional<TimelineItem> getPredictionsForToken(int64_t token) const override;
@@ -561,8 +565,7 @@ private:
     void flushTokens(nsecs_t flushTime) REQUIRES(mMutex);
 
     static constexpr size_t kMaxTokens = 500;
-    ftl::StaticVector<std::pair<int64_t, TimelineItem>, kMaxTokens> mPredictions GUARDED_BY(mMutex);
-    int64_t mCurrentToken GUARDED_BY(mMutex);
+    SfTokenRing* mRing GUARDED_BY(mMutex) = nullptr;
     mutable std::mutex mMutex;
 };
 
@@ -767,7 +770,7 @@ private:
 
     // Sliding window of display frames. TODO(b/168072834): compare perf with fixed size array
     std::deque<std::shared_ptr<DisplayFrame>> mDisplayFrames GUARDED_BY(mMutex);
-    std::vector<std::pair<std::shared_ptr<FenceTime>, std::shared_ptr<DisplayFrame>>>
+    std::deque<std::pair<std::shared_ptr<FenceTime>, std::shared_ptr<DisplayFrame>>>
             mPendingPresentFences GUARDED_BY(mMutex);
     std::shared_ptr<DisplayFrame> mCurrentDisplayFrame GUARDED_BY(mMutex);
     TokenManager mTokenManager;

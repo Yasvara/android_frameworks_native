@@ -219,7 +219,7 @@ private:
     void detachFromParent(LayerHierarchy*);
     void attachToRelativeParent(LayerHierarchy*);
     void detachFromRelativeParent(LayerHierarchy*);
-    std::vector<LayerHierarchy*> getDescendants(LayerHierarchy*);
+    const std::vector<LayerHierarchy*>& getDescendants(LayerHierarchy*);
     void attachHierarchyToRelativeParent(LayerHierarchy*);
     void detachHierarchyFromRelativeParent(LayerHierarchy*);
     void init(const std::vector<std::unique_ptr<RequestedLayerState>>&);
@@ -231,6 +231,7 @@ private:
 
     std::unordered_map<uint32_t, LayerHierarchy*> mLayerIdToHierarchy;
     std::vector<std::unique_ptr<LayerHierarchy>> mHierarchies;
+    std::vector<LayerHierarchy*> mScratchDescendants;
     LayerHierarchy mRoot{nullptr};
     LayerHierarchy mOffscreenRoot{nullptr};
     bool mInitialized = false;

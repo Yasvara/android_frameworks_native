@@ -758,27 +758,44 @@ sk_sp<SkImage> VkKawaseBlur::execute(SkiaGpuContext* context, const sk_sp<SkImag
     inWrite.pImageInfo = &inImgInfo;
     mFn.updateDescriptorSets(mDevice, 1, &inWrite, 0, nullptr);
 
-    // 4. Barrier input -> SHADER_READ_ONLY_OPTIMAL inline inside Skia's primary command buffer
-    VkImageMemoryBarrier inBarrier = {};
-    inBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    inBarrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    inBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    inBarrier.oldLayout = inVkInfo.fImageLayout;
-    inBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    inBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    inBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    inBarrier.image = inVkInfo.fImage;
-    inBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    inBarrier.subresourceRange.baseMipLevel = 0;
-    inBarrier.subresourceRange.levelCount = 1;
-    inBarrier.subresourceRange.baseArrayLayer = 0;
-    inBarrier.subresourceRange.layerCount = 1;
+    // 4. Barrier input + any touched blur slot surfaces -> SHADER_READ_ONLY_OPTIMAL inline
+    // inside Skia's primary command buffer so mRenderPassLoad never sees a layout mismatch
+    // after Skia fallback (e.g. YCbCr video frames).
+    VkImageMemoryBarrier barriers[1 + YAS_VK_BLUR_MAX_SLOTS] = {};
+    uint32_t barrierCount = 0;
+
+    auto pushBarrier = [&](VkImage img, VkImageLayout oldLayout) {
+        VkImageMemoryBarrier& b = barriers[barrierCount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b.oldLayout = oldLayout;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img;
+        b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b.subresourceRange.baseMipLevel = 0;
+        b.subresourceRange.levelCount = 1;
+        b.subresourceRange.baseArrayLayer = 0;
+        b.subresourceRange.layerCount = 1;
+    };
+
+    pushBarrier(inVkInfo.fImage, inVkInfo.fImageLayout);
+    for (uint32_t s = 0; s < neededSlots; ++s) {
+        if (slotVkInfo[s].fImageLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            pushBarrier(slotVkInfo[s].fImage, slotVkInfo[s].fImageLayout);
+        }
+    }
+
     mFn.cmdPipelineBarrier(cmd,
                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                                    VK_PIPELINE_STAGE_TRANSFER_BIT |
                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
-                           &inBarrier);
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                           0, 0, nullptr, 0, nullptr, barrierCount, barriers);
 
     const uint32_t inW = static_cast<uint32_t>(std::max(1, inBeTex.width()));
     const uint32_t inH = static_cast<uint32_t>(std::max(1, inBeTex.height()));

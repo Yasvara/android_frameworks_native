@@ -16,6 +16,8 @@
 
 #include <common/FlagManager.h>
 #include <compositionengine/impl/planner/LayerState.h>
+#include <ftl/small_vector.h>
+#include <surfaceflinger_rs.h>
 
 namespace {
 extern "C" const char* __attribute__((unused)) __asan_default_options() {
@@ -177,16 +179,19 @@ bool operator==(const LayerState& lhs, const LayerState& rhs) {
 }
 
 NonBufferHash getNonBufferHash(const std::vector<const LayerState*>& layers) {
-    size_t hash = 0;
+    if (layers.empty()) {
+        return 0;
+    }
+    ftl::SmallVector<uint64_t, 32> hashes;
     for (const auto layer : layers) {
         if (layer->isMoving() || layer->isNewTopLayer()) {
-            plannerHashCombine(hash, static_cast<size_t>(layer->getId()));
+            hashes.push_back(static_cast<uint64_t>(static_cast<size_t>(layer->getId())));
         } else {
-            plannerHashCombine(hash, layer->getHash());
+            hashes.push_back(static_cast<uint64_t>(layer->getHash()));
         }
     }
-
-    return hash;
+    return static_cast<NonBufferHash>(
+            sf_rs_planner_hash_combine_batch(hashes.data(), hashes.size()));
 }
 
 } // namespace android::compositionengine::impl::planner

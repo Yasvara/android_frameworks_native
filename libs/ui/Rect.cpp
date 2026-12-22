@@ -17,6 +17,9 @@
 #include <android-base/stringprintf.h>
 #include <system/graphics.h>
 #include <ui/Rect.h>
+#ifdef YASVARA_UI_RUST_CORE
+#include <yasvara_ui_core.h>
+#endif
 
 namespace android {
 
@@ -27,6 +30,7 @@ static const Rect* const volatile kKeepEmptyRectSymbol __attribute__((used)) =
 static const Rect* const volatile kKeepInvalidRectSymbol __attribute__((used)) =
         &Rect::INVALID_RECT;
 
+#ifndef YASVARA_UI_RUST_CORE
 static inline int32_t min(int32_t a, int32_t b) {
     return (a < b) ? a : b;
 }
@@ -34,6 +38,7 @@ static inline int32_t min(int32_t a, int32_t b) {
 static inline int32_t max(int32_t a, int32_t b) {
     return (a > b) ? a : b;
 }
+#endif
 
 void Rect::makeInvalid() {
     left = 0;
@@ -96,14 +101,26 @@ const Rect Rect::operator -(const Point& rhs) const {
 }
 
 bool Rect::intersect(const Rect& with, Rect* result) const {
+#ifdef YASVARA_UI_RUST_CORE
+    return yasvara_ui_rect_intersect(reinterpret_cast<const UiRect*>(this),
+                                     reinterpret_cast<const UiRect*>(&with),
+                                     reinterpret_cast<UiRect*>(result));
+#else
     result->left = max(left, with.left);
     result->top = max(top, with.top);
     result->right = min(right, with.right);
     result->bottom = min(bottom, with.bottom);
     return !(result->isEmpty());
+#endif
 }
 
 Rect Rect::transform(uint32_t xform, int32_t width, int32_t height) const {
+#ifdef YASVARA_UI_RUST_CORE
+    Rect result;
+    yasvara_ui_rect_transform(reinterpret_cast<const UiRect*>(this), xform, width, height,
+                              reinterpret_cast<UiRect*>(&result));
+    return result;
+#else
     Rect result(*this);
     if (xform & HAL_TRANSFORM_FLIP_H) {
         result = Rect(width - result.right, result.top, width - result.left,
@@ -121,9 +138,17 @@ Rect Rect::transform(uint32_t xform, int32_t width, int32_t height) const {
         result = Rect(left, top, right, bottom);
     }
     return result;
+#endif
 }
 
 Rect Rect::reduce(const Rect& exclude) const {
+#ifdef YASVARA_UI_RUST_CORE
+    Rect result;
+    yasvara_ui_rect_reduce(reinterpret_cast<const UiRect*>(this),
+                           reinterpret_cast<const UiRect*>(&exclude),
+                           reinterpret_cast<UiRect*>(&result));
+    return result;
+#else
     Rect result(Rect::EMPTY_RECT);
 
     uint32_t mask = 0;
@@ -152,6 +177,7 @@ Rect Rect::reduce(const Rect& exclude) const {
     }
 
     return result;
+#endif
 }
 
 std::string to_string(const android::Rect& rect) {

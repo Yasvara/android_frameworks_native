@@ -18,7 +18,10 @@
 
 #include <binder/IBinder.h>
 #include <utils/Timers.h>
-#include <set>
+#include <cstdint>
+#include <vector>
+
+struct InputFlingerAnrTable;
 
 namespace android::inputdispatcher {
 
@@ -28,6 +31,13 @@ namespace android::inputdispatcher {
  */
 class AnrTracker {
 public:
+    AnrTracker();
+    ~AnrTracker();
+    AnrTracker(const AnrTracker&) = delete;
+    AnrTracker& operator=(const AnrTracker&) = delete;
+    AnrTracker(AnrTracker&& other) noexcept;
+    AnrTracker& operator=(AnrTracker&& other) noexcept;
+
     void insert(nsecs_t timeoutTime, nsecs_t preAnrTime, sp<IBinder> token);
     void erase(nsecs_t timeoutTime, const sp<IBinder>& token);
     void eraseToken(const sp<IBinder>& token);
@@ -54,30 +64,17 @@ public:
     sp<IBinder> popNextPreAnr();
 
 private:
-    struct Entry {
-        nsecs_t timeoutTime;
-        sp<IBinder> token;
-        // Carried along for cross-erasure only, not used for comparison
-        nsecs_t preAnrTime;
-        bool operator<(const Entry& other) const {
-            return std::tie(timeoutTime, token) < std::tie(other.timeoutTime, other.token);
-        }
+    struct TokenRef {
+        uintptr_t raw;
+        sp<IBinder> strong;
+        uint32_t anrCount;
+        uint32_t preCount;
     };
 
-    // Optimization: use a multiset to keep track of the event timeouts. When an event is sent
-    // to the InputConsumer, we add an entry to this structure. We look at the smallest value to
-    // determine if any of the connections is unresponsive, and to determine when we should wake
-    // next for the future ANR check.
-    // Using a multiset helps quickly look up the next timeout due.
-    //
-    // We must use a multi-set, because it is plausible (although highly unlikely) to have entries
-    // from the same connection and same timestamp, but different sequence numbers.
-    // We are not tracking sequence numbers, and just allow duplicates to exist.
-    std::multiset<Entry> mAnrTimeouts;
-
-    // We keep a separate multiset of pre-ANR timeouts.
-    std::multiset<std::pair<nsecs_t /*preAnrTime*/, sp<IBinder> /*connectionToken*/>>
-            mPreAnrTimeouts;
+    // Flat SoA NEON128 Rust table (zero per-event heap alloc/free).
+    InputFlingerAnrTable* mTable;
+    // Small flat ref-table keeping active connection sp<IBinder> alive (typically 1-4 entries).
+    std::vector<TokenRef> mTokenRefs;
 };
 
 } // namespace android::inputdispatcher

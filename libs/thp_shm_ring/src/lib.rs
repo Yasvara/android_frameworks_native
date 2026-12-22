@@ -29,10 +29,11 @@ use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 pub const THP_SHM_MAGIC: u32 = 0x5448_5053; // "THPS"
 pub const THP_SHM_VERSION: u32 = 1;
-pub const THP_SHM_CAP: usize = 512;
-pub const THP_SHM_MASK: usize = 511;
+pub const THP_SHM_CAP: usize = 2048;
+pub const THP_SHM_MASK: usize = 2047;
+pub const THP_SHM_URGENT_RESERVE: usize = 64;
 pub const THP_SHM_MAX_POINTS: usize = 10;
-pub const THP_SHM_MMAP_BYTES: usize = 200_704; // 49 * 4096 bytes
+pub const THP_SHM_MMAP_BYTES: usize = 790_528; // 193 * 4096 bytes
 
 // ThpShmPoint::action
 pub const THP_SHM_ACTION_NONE: u8 = 0;
@@ -147,7 +148,7 @@ const _: () = {
     assert!(offset_of!(ThpShmHeader, write_seq) == 64);
     assert!(offset_of!(ThpShmHeader, read_seq) == 128);
 
-    assert!(size_of::<ThpShmRing>() == 196_800);
+    assert!(size_of::<ThpShmRing>() == 786_624);
     assert!(align_of::<ThpShmRing>() == 64);
     assert!(offset_of!(ThpShmRing, slots) == 192);
     assert!(size_of::<ThpShmRing>() <= THP_SHM_MMAP_BYTES);
@@ -278,7 +279,12 @@ impl ShmRingProducer {
         let w = ring.header.write_seq.load(Ordering::Relaxed);
         let r = ring.header.read_seq.load(Ordering::Acquire);
 
-        if w.wrapping_sub(r) >= THP_SHM_CAP as u64 {
+        let limit = if (flags & THP_SHM_SLOT_FLAG_URGENT_EDGE) != 0 {
+            THP_SHM_CAP as u64
+        } else {
+            (THP_SHM_CAP - THP_SHM_URGENT_RESERVE) as u64
+        };
+        if w.wrapping_sub(r) >= limit {
             let drops = ring.header.drop_count.load(Ordering::Relaxed);
             ring.header
                 .drop_count

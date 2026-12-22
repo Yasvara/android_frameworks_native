@@ -17,16 +17,20 @@
 #pragma once
 
 #include <android-base/thread_annotations.h>
+#include <surfaceflinger_rs.h>
 #include <sys/types.h>
+#include <memory>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 namespace android::scheduler {
 class SmallAreaDetectionAllowMappings {
-    using AppIdThresholdMap = std::unordered_map<int32_t, float>;
-
 public:
+    SmallAreaDetectionAllowMappings();
+    ~SmallAreaDetectionAllowMappings();
+    SmallAreaDetectionAllowMappings(const SmallAreaDetectionAllowMappings&) = delete;
+    SmallAreaDetectionAllowMappings& operator=(const SmallAreaDetectionAllowMappings&) = delete;
+
     void update(std::vector<std::pair<int32_t, float>>& appIdThresholdMappings);
     void setThresholdForAppId(int32_t appId, float threshold) EXCLUDES(mLock);
     std::optional<float> getThresholdForAppId(int32_t uid) EXCLUDES(mLock);
@@ -34,6 +38,9 @@ public:
 private:
     static bool isValidThreshold(float threshold) { return threshold >= 0.0f && threshold <= 1.0f; }
     mutable std::mutex mLock;
-    AppIdThresholdMap mMap GUARDED_BY(mLock);
+    struct RustDeleter {
+        void operator()(SfUidFloatMap* ptr) const { sf_rs_uid_f32_map_free(ptr); }
+    };
+    std::unique_ptr<SfUidFloatMap, RustDeleter> mMap GUARDED_BY(mLock);
 };
 } // namespace android::scheduler

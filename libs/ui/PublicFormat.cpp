@@ -17,6 +17,9 @@
 #include <aidl/android/hardware/graphics/common/PixelFormat.h>
 #include <ui/PublicFormat.h>
 #include "aidl/android/hardware/graphics/common/Dataspace.h"
+#ifdef YASVARA_UI_RUST_CORE
+#include <yasvara_ui_core.h>
+#endif
 
 // ----------------------------------------------------------------------------
 namespace android {
@@ -25,6 +28,9 @@ namespace android {
 using ::aidl::android::hardware::graphics::common::Dataspace;
 using ::aidl::android::hardware::graphics::common::PixelFormat;
 int mapPublicFormatToHalFormat(PublicFormat f) {
+#ifdef YASVARA_UI_RUST_CORE
+    return yasvara_ui_public_to_hal_format(static_cast<int32_t>(f));
+#else
     switch (f) {
         case PublicFormat::JPEG:
         case PublicFormat::DEPTH_POINT_CLOUD:
@@ -44,9 +50,14 @@ int mapPublicFormatToHalFormat(PublicFormat f) {
             // Most formats map 1:1
             return static_cast<int>(f);
     }
+#endif
 }
 
 android_dataspace mapPublicFormatToHalDataspace(PublicFormat f) {
+#ifdef YASVARA_UI_RUST_CORE
+    return static_cast<android_dataspace>(
+            yasvara_ui_public_to_hal_dataspace(static_cast<int32_t>(f)));
+#else
     Dataspace dataspace;
     switch (f) {
         case PublicFormat::JPEG:
@@ -87,9 +98,14 @@ android_dataspace mapPublicFormatToHalDataspace(PublicFormat f) {
             break;
     }
     return static_cast<android_dataspace>(dataspace);
+#endif
 }
 
 PublicFormat mapHalFormatDataspaceToPublicFormat(int format, android_dataspace dataSpace) {
+#ifdef YASVARA_UI_RUST_CORE
+    return static_cast<PublicFormat>(yasvara_ui_hal_to_public_format(
+            static_cast<int32_t>(format), static_cast<int32_t>(dataSpace)));
+#else
     Dataspace ds = static_cast<Dataspace>(dataSpace);
     switch (format) {
         case HAL_PIXEL_FORMAT_RAW10:
@@ -173,6 +189,7 @@ PublicFormat mapHalFormatDataspaceToPublicFormat(int format, android_dataspace d
         default:
             return PublicFormat::UNKNOWN;
     }
+#endif
 }
 
 // ----------------------------------------------------------------------------

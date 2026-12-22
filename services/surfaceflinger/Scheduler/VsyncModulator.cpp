@@ -51,13 +51,12 @@ VsyncModulator::VsyncConfigOpt VsyncModulator::setTransactionSchedule(
 
     for (auto& info : earlyWakeupInfos) {
         sp<IBinder> token = info.token;
-        std::string trace = info.trace;
 
         switch (schedule) {
             case Schedule::EarlyStart:
                 if (token) {
                     SFTRACE_FORMAT_INSTANT("%s: EarlyStart requested by %s with token %p", __func__,
-                                           trace.c_str(), token.get());
+                                           info.trace.c_str(), token.get());
                     mEarlyWakeupRequests[token] =
                             std::make_unique<gui::EarlyWakeupInfo>(std::move(info));
                     token->linkToDeath(sp<DeathRecipient>::fromExisting(this));
@@ -68,7 +67,7 @@ VsyncModulator::VsyncConfigOpt VsyncModulator::setTransactionSchedule(
             case Schedule::EarlyEnd: {
                 if (token && mEarlyWakeupRequests.erase(token)) {
                     SFTRACE_FORMAT_INSTANT("%s: EarlyEnd requested by %s with token %p", __func__,
-                                           trace.c_str(), token.get());
+                                           info.trace.c_str(), token.get());
                     token->unlinkToDeath(sp<DeathRecipient>::fromExisting(this));
                 } else {
                     ALOGW("%s: Unexpected EarlyEnd %s", __func__, info.toString().c_str());
@@ -81,8 +80,8 @@ VsyncModulator::VsyncConfigOpt VsyncModulator::setTransactionSchedule(
                 // because we got both eEarlyWakeupStart and eEarlyWakeupEnd in the
                 // same transaction. Clean up state for any earlyWakeupEnd operations.
                 if (!info.isStartRequest) {
-                    ALOGW("%s: Clearing request by %s with token %p", __func__, trace.c_str(),
-                          token.get());
+                    ALOGW("%s: Clearing request by %s with token %p", __func__,
+                          info.trace.c_str(), token.get());
                     mEarlyWakeupRequests.erase(token);
                 }
                 break;

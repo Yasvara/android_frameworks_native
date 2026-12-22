@@ -1658,6 +1658,23 @@ void InputReader::drainShmEventsLocked(nsecs_t now) {
         return -1;
     };
 
+    auto isPureMoveFrame = [this](const ShmTouchFrameOut& fr) REQUIRES(mLock) -> bool {
+        const size_t cnt = std::min<size_t>(fr.count, fr.points.size());
+        if (cnt == 0) {
+            return false;
+        }
+        for (size_t i = 0; i < cnt; ++i) {
+            if (fr.points[i].action != kThpShmActionMove) {
+                return false;
+            }
+            if (mShmActivePointers.find(static_cast<int32_t>(fr.points[i].slot)) ==
+                mShmActivePointers.end()) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     std::array<ShmTouchFrameOut, kShmDrainBatchSize> batch{};
     for (;;) {
         const size_t nFrames = thp_shm_drain_batch(
@@ -1666,6 +1683,7 @@ void InputReader::drainShmEventsLocked(nsecs_t now) {
             break;
         }
 
+        bool pendingMoveDirty = false;
         for (size_t f = 0; f < nFrames; ++f) {
             const ShmTouchFrameOut& frame = batch[f];
             const nsecs_t eventTime =
@@ -1685,6 +1703,7 @@ void InputReader::drainShmEventsLocked(nsecs_t now) {
                                         /*policyFlags=*/{}, displayId, xPrecision, yPrecision);
                     mShmActivePointers.clear();
                     mShmDownTime = 0;
+                    pendingMoveDirty = false;
                 }
                 continue;
             }
@@ -1716,10 +1735,12 @@ void InputReader::drainShmEventsLocked(nsecs_t now) {
                                         xPrecision, yPrecision);
                     mShmActivePointers.erase(it);
                 }
+                pendingMoveDirty = false;
             }
 
             // 2. Process MOVE updates for already-active pointers.
             bool anyMove = false;
+            bool anyCoordChanged = false;
             for (size_t p = 0; p < ptCount; ++p) {
                 const ShmTouchPointOut& pt = frame.points[p];
                 if (pt.action != kThpShmActionMove) {
@@ -1728,10 +1749,19 @@ void InputReader::drainShmEventsLocked(nsecs_t now) {
                 const int32_t pointerId = static_cast<int32_t>(pt.slot);
                 auto it = mShmActivePointers.find(pointerId);
                 if (it != mShmActivePointers.end()) {
+                    const float prevX = it->second.coords.getX();
+                    const float prevY = it->second.coords.getY();
                     it->second.properties = makeShmPointerProperties(pt);
                     it->second.coords = makeShmPointerCoords(pt);
+                    if (it->second.coords.getX() != prevX ||
+                        it->second.coords.getY() != prevY) {
+                        anyCoordChanged = true;
+                    }
                     anyMove = true;
                 }
+            }
+            if (anyMove && anyCoordChanged) {
+                pendingMoveDirty = true;
             }
 
             // 3. Process DOWN transitions (and unseen MOVE contacts to preserve gesture integrity).
@@ -1751,8 +1781,11 @@ void InputReader::drainShmEventsLocked(nsecs_t now) {
                                            });
                 if (mShmActivePointers.size() == 1) {
                     mShmDownTime = eventTime;
+                    // Match TouchInputMapper for internal touchscreens (IsExternal == false):
+                    // do not set PolicyFlag::WAKE, otherwise incidental touches during screen-off
+                    // trigger WAKE_REASON_WAKE_MOTION and wake back into the lockscreen.
                     emitShmMotionLocked(eventTime, now, AMOTION_EVENT_ACTION_DOWN,
-                                        PolicyFlag::WAKE, displayId, xPrecision, yPrecision);
+                                        /*policyFlags=*/{}, displayId, xPrecision, yPrecision);
                 } else {
                     const int32_t pointerIdx = findPointerIndex(pointerId);
                     const int32_t action = AMOTION_EVENT_ACTION_POINTER_DOWN |
@@ -1760,12 +1793,17 @@ void InputReader::drainShmEventsLocked(nsecs_t now) {
                     emitShmMotionLocked(eventTime, now, action, /*policyFlags=*/{}, displayId,
                                         xPrecision, yPrecision);
                 }
+                pendingMoveDirty = false;
             }
 
-            // 4. Emit batched MOVE for all active pointers if any moved.
-            if (anyMove && !mShmActivePointers.empty()) {
+            // 4. Emit batched MOVE for all active pointers only when coordinates actually moved,
+            // and coalesce superseded pure-MOVE frames when a 16K burst backs up > 4 frames.
+            const bool coalesceMove =
+                    (nFrames > 4) && (f + 1 < nFrames) && isPureMoveFrame(batch[f + 1]);
+            if (pendingMoveDirty && !mShmActivePointers.empty() && !coalesceMove) {
                 emitShmMotionLocked(eventTime, now, AMOTION_EVENT_ACTION_MOVE, /*policyFlags=*/{},
                                     displayId, xPrecision, yPrecision);
+                pendingMoveDirty = false;
             }
         }
 

@@ -43,13 +43,25 @@ void TransactionHandler::collectTransactions() {
             break;
         }
         const auto& token = maybeTransaction->applyToken;
-        mPendingTransactionQueues[token].emplace(std::move(*maybeTransaction));
+        if (auto it = mPendingTransactionQueues.find(token);
+            it != mPendingTransactionQueues.end()) {
+            it->second.emplace(std::move(*maybeTransaction));
+        } else if (!mFreeQueueNodes.empty()) {
+            auto node = std::move(mFreeQueueNodes.back());
+            mFreeQueueNodes.pop_back();
+            node.key() = token;
+            node.mapped().emplace(std::move(*maybeTransaction));
+            mPendingTransactionQueues.insert(std::move(node));
+        } else {
+            mPendingTransactionQueues[token].emplace(std::move(*maybeTransaction));
+        }
     }
 }
 
 std::vector<QueuedTransactionState> TransactionHandler::flushTransactions() {
     // Collect transaction that are ready to be applied.
     std::vector<QueuedTransactionState> transactions;
+    transactions.reserve(mPendingTransactionQueues.size());
     TransactionFlushState flushState;
     flushState.queueProcessTime = systemTime();
     // Expire signal tokens.
@@ -76,11 +88,14 @@ std::vector<QueuedTransactionState> TransactionHandler::flushTransactions() {
     // we can continue to resolve dependency chains of barriers as far as possible.
     int lastTransactionsPendingBarrier = 0;
     int transactionsPendingBarrier = 0;
+    bool signalledNewBarrier = false;
     do {
         lastTransactionsPendingBarrier = transactionsPendingBarrier;
+        signalledNewBarrier = false;
         // Collect transactions that are ready to be applied.
-        transactionsPendingBarrier = flushPendingTransactionQueues(transactions, flushState);
-    } while (lastTransactionsPendingBarrier != transactionsPendingBarrier);
+        transactionsPendingBarrier =
+                flushPendingTransactionQueues(transactions, flushState, signalledNewBarrier);
+    } while (signalledNewBarrier && lastTransactionsPendingBarrier != transactionsPendingBarrier);
 
     applyUnsignaledBufferTransaction(transactions, flushState);
 
@@ -139,13 +154,15 @@ void TransactionHandler::applyUnsignaledBufferTransaction(
     }
     popTransactionFromPending(transactions, flushState, queue);
     if (queue.empty()) {
-        it = mPendingTransactionQueues.erase(it);
+        auto node = mPendingTransactionQueues.extract(it);
+        node.key() = nullptr;
+        mFreeQueueNodes.push_back(std::move(node));
     }
 }
 
 void TransactionHandler::popTransactionFromPending(
         std::vector<QueuedTransactionState>& transactions, TransactionFlushState& flushState,
-        std::queue<QueuedTransactionState>& queue) {
+        std::queue<QueuedTransactionState>& queue, bool* signalledNewBarrier) {
     auto& transaction = queue.front();
     // Transaction is ready move it from the pending queue.
     flushState.firstTransaction = false;
@@ -165,6 +182,9 @@ void TransactionHandler::popTransactionFromPending(
     for (const auto& b : readyToApplyTransaction.transactionBarriers) {
         if (b.kind == android::gui::TransactionBarrier::BarrierKind::KIND_SIGNAL) {
             mSignalledTransactionBarriers[b.barrierToken] = flushState.queueProcessTime;
+            if (signalledNewBarrier) {
+                *signalledNewBarrier = true;
+            }
         }
     }
 }
@@ -207,7 +227,8 @@ TransactionHandler::TransactionReadiness TransactionHandler::applyFilters(
 }
 
 int TransactionHandler::flushPendingTransactionQueues(
-        std::vector<QueuedTransactionState>& transactions, TransactionFlushState& flushState) {
+        std::vector<QueuedTransactionState>& transactions, TransactionFlushState& flushState,
+        bool& signalledNewBarrier) {
     int transactionsPendingBarrier = 0;
     auto it = mPendingTransactionQueues.begin();
     while (it != mPendingTransactionQueues.end()) {
@@ -228,11 +249,15 @@ int TransactionHandler::flushPendingTransactionQueues(
                 break;
             }
             // ready == TransactionReadiness::Ready
-            popTransactionFromPending(transactions, flushState, queue);
+            popTransactionFromPending(transactions, flushState, queue, &signalledNewBarrier);
         }
 
         if (queue.empty()) {
-            it = mPendingTransactionQueues.erase(it);
+            auto next = std::next(it, 1);
+            auto node = mPendingTransactionQueues.extract(it);
+            node.key() = nullptr;
+            mFreeQueueNodes.push_back(std::move(node));
+            it = next;
         } else {
             it = std::next(it, 1);
         }

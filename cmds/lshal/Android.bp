@@ -82,12 +82,13 @@ cc_defaults {
 }
 
 // delete me and/or convert to AIDL
-cc_binary {
+rust_binary {
     name: "lshal",
-    defaults: ["lshal_defaults"],
-    srcs: [
-        "main.cpp",
-    ],
+    defaults: ["yasvara_hw_rust_defaults"],
+    prefer_rlib: true,
+    crate_name: "lshal",
+    edition: "2021",
+    srcs: ["rust/src/main.rs"],
 }
 
 cc_test {

@@ -22,6 +22,7 @@
 
 #include <android/gui/JankData.h>
 #include <binder/IBinder.h>
+#include <surfaceflinger_rs.h>
 #include <utils/Mutex.h>
 
 namespace android {
@@ -57,7 +58,7 @@ protected:
     friend class scheduler::FrameTimelineTest;
 
 private:
-    JankTracker() {}
+    JankTracker();
     JankTracker(const JankTracker&) = delete;
     JankTracker(JankTracker&&) = delete;
 
@@ -71,6 +72,7 @@ private:
 
     void addJankListenerLocked(int32_t layerId, sp<IBinder> listener) REQUIRES(mLock);
     void doFlushJankData(int32_t layerId);
+    void dispatchJankData(int32_t layerId, std::vector<gui::JankData>&& jankData, int64_t maxVsync);
     void markJankListenerForRemovalLocked(int32_t layerId, sp<IBinder> listener, int64_t afterVsync)
             REQUIRES(mLock);
 
@@ -93,7 +95,7 @@ private:
     std::mutex mLock;
     std::unordered_multimap<int32_t, Listener> mJankListeners GUARDED_BY(mLock);
     std::mutex mJankDataLock;
-    std::unordered_map<int32_t, std::vector<gui::JankData>> mJankData GUARDED_BY(mJankDataLock);
+    SfJankBatcher* mJankBatcher GUARDED_BY(mJankDataLock) = nullptr;
 
     friend class JankTrackerTest;
 };

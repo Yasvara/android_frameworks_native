@@ -23,6 +23,7 @@ pub const Q_GETQUOTA: u32 = 0x0080_0007;
 const EPERM: i32 = 1;
 const ESRCH: i32 = 3;
 const ENOSYS: i32 = 38;
+const MAX_QUOTA_DEVICES: usize = 1024;
 
 #[inline]
 pub const fn qcmd(cmd: u32, quota_type: u32) -> c_int {
@@ -146,9 +147,13 @@ impl QuotaDeviceCache {
                     };
 
                     let dev_id = meta.dev();
-                    if let std::collections::hash_map::Entry::Vacant(slot) = new_map.entry(dev_id) {
-                        if let Ok(dev_cstr) = CString::new(device) {
-                            slot.insert(dev_cstr);
+                    if new_map.len() < MAX_QUOTA_DEVICES {
+                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                            new_map.entry(dev_id)
+                        {
+                            if let Ok(dev_cstr) = CString::new(device) {
+                                slot.insert(dev_cstr);
+                            }
                         }
                     }
                 }

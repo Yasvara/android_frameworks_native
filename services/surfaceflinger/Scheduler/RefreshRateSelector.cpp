@@ -37,6 +37,7 @@
 #include <ftl/match.h>
 #include <ftl/unit.h>
 #include <scheduler/FrameRateMode.h>
+#include <surfaceflinger_rs.h>
 
 #include "RefreshRateSelector.h"
 
@@ -527,12 +528,7 @@ float RefreshRateSelector::calculateNonExactMatchingLayerScoreLocked(const Layer
 }
 
 float RefreshRateSelector::calculateDistanceScoreLocked(Fps referenceRate, Fps refreshRate) const {
-    using fps_approx_ops::operator>=;
-    const float ratio = referenceRate >= refreshRate
-            ? refreshRate.getValue() / referenceRate.getValue()
-            : referenceRate.getValue() / refreshRate.getValue();
-    // Use ratio^2 to get a lower score the more we get further from the reference rate.
-    return ratio * ratio;
+    return sf_rs_distance_score(referenceRate.getValue(), refreshRate.getValue());
 }
 
 float RefreshRateSelector::calculateDistanceScoreFromMaxLocked(Fps refreshRate) const {
@@ -602,14 +598,16 @@ float RefreshRateSelector::calculateLayerScoreLocked(const LayerRequirement& lay
 auto RefreshRateSelector::getRankedFrameRates(const std::vector<LayerRequirement>& allLayers,
                                               GlobalSignals signals, Fps pacesetterFps) const
         -> RankedFrameRates {
-    GetRankedFrameRatesCache cache{allLayers, signals, pacesetterFps};
-
     std::lock_guard lock(mLock);
 
-    if (mGetRankedFrameRatesCache && mGetRankedFrameRatesCache->matches(cache)) {
+    if (mGetRankedFrameRatesCache &&
+        mGetRankedFrameRatesCache->layers == allLayers &&
+        mGetRankedFrameRatesCache->signals == signals &&
+        isApproxEqual(mGetRankedFrameRatesCache->pacesetterFps, pacesetterFps)) {
         return mGetRankedFrameRatesCache->result;
     }
 
+    GetRankedFrameRatesCache cache{allLayers, signals, pacesetterFps};
     cache.result = getRankedFrameRatesLocked(allLayers, signals, pacesetterFps);
     if (FlagManager::getInstance().bugfix_force_recompute_content_requirements()) {
         const bool isSelectedModeAllowed = cache.result.ranking.empty() ||
@@ -652,6 +650,7 @@ LayerRequirementPtrs filterLayersForOutput(
     const bool allowArbitraryFollowerRates =
             FlagManager::getInstance().follower_arbitrary_refresh_rate_selection_combined();
     LayerRequirementPtrs filteredLayers;
+    filteredLayers.reserve(layers.size());
     for (const auto& layer : layers) {
         if (!allowArbitraryFollowerRates ||
             outputFilter.layerStack == layer.layerFilter.layerStack) {
@@ -904,6 +903,34 @@ auto RefreshRateSelector::getRankedFrameRatesLocked(const std::vector<LayerRequi
         scores.emplace_back(RefreshRateScore{it, 0.0f});
     }
 
+    // Precompute distance scores from max refresh rate in a single NEON f32x4 batch
+    // when any Max-vote layer is present, avoiding repeated scalar FFI calls.
+    std::array<float, 32> maxDistanceScoresStack{};
+    std::vector<float> maxDistanceScoresHeap;
+    float* maxDistanceScores = nullptr;
+    if (maxVoteLayers > 0 && !scores.empty()) {
+        const size_t modeCount = scores.size();
+        const float maxFpsVal = mAppRequestFrameRates.back().fps.getValue();
+        if (modeCount <= maxDistanceScoresStack.size()) {
+            std::array<float, 32> modeFpsStack{};
+            for (size_t i = 0; i < modeCount; ++i) {
+                modeFpsStack[i] = scores[i].frameRateMode.fps.getValue();
+            }
+            sf_rs_distance_scores_batch(maxFpsVal, modeFpsStack.data(), modeCount,
+                                        maxDistanceScoresStack.data());
+            maxDistanceScores = maxDistanceScoresStack.data();
+        } else {
+            std::vector<float> modeFpsHeap(modeCount);
+            maxDistanceScoresHeap.resize(modeCount);
+            for (size_t i = 0; i < modeCount; ++i) {
+                modeFpsHeap[i] = scores[i].frameRateMode.fps.getValue();
+            }
+            sf_rs_distance_scores_batch(maxFpsVal, modeFpsHeap.data(), modeCount,
+                                        maxDistanceScoresHeap.data());
+            maxDistanceScores = maxDistanceScoresHeap.data();
+        }
+    }
+
     for (const auto* layerPtr : layers) {
         const auto& layer = *layerPtr;
         ALOGV("Calculating score for %s (%s, weight %.2f, desired %.2f, category %s) ",
@@ -918,7 +945,8 @@ auto RefreshRateSelector::getRankedFrameRatesLocked(const std::vector<LayerRequi
 
         const auto weight = layer.weight;
 
-        for (auto& [mode, overallScore, fixedRateBelowThresholdLayersScore] : scores) {
+        for (size_t modeIdx = 0; modeIdx < scores.size(); ++modeIdx) {
+            auto& [mode, overallScore, fixedRateBelowThresholdLayersScore] = scores[modeIdx];
             const auto& [fps, modePtr] = mode;
             const bool isSeamlessSwitch = modePtr->getGroup() == activeMode.getGroup();
 
@@ -971,7 +999,9 @@ auto RefreshRateSelector::getRankedFrameRatesLocked(const std::vector<LayerRequi
                 continue;
             }
 
-            const float layerScore = calculateLayerScoreLocked(layer, fps, isSeamlessSwitch);
+            const float layerScore = (layer.vote == LayerVoteType::Max && maxDistanceScores != nullptr)
+                    ? maxDistanceScores[modeIdx]
+                    : calculateLayerScoreLocked(layer, fps, isSeamlessSwitch);
             const float weightedLayerScore = weight * layerScore;
 
             // Layer with fixed source has a special consideration which depends on the
@@ -1402,7 +1432,9 @@ auto RefreshRateSelector::rankFrameRates(std::optional<int> anchorGroupOpt,
     using namespace fps_approx_ops;
     const bool ascending = (refreshRateOrder == RefreshRateOrder::Ascending);
     const auto preferredFpsForMode = getPreferredFpsForMode(anchorGroupOpt, refreshRateOrder);
-    std::deque<ScoredFrameRate> ranking;
+    FrameRateRanking ranking;
+    ranking.reserve(mPrimaryFrameRates.size());
+    std::optional<size_t> frontIdx;
     const auto rankFrameRate = [&](const FrameRateMode& frameRateMode) REQUIRES(mLock) {
         const auto& modePtr = frameRateMode.modePtr;
         if ((anchorGroupOpt && modePtr->getGroup() != anchorGroupOpt) ||
@@ -1424,13 +1456,15 @@ auto RefreshRateSelector::rankFrameRates(std::optional<int> anchorGroupOpt,
         constexpr float kScore = std::numeric_limits<float>::max();
         if (preferredDisplayModeOpt) {
             if (*preferredDisplayModeOpt == modePtr->getId()) {
-                ranking.emplace_front(ScoredFrameRate{frameRateMode, kScore});
+                frontIdx = ranking.size();
+                ranking.emplace_back(ScoredFrameRate{frameRateMode, kScore});
                 return;
             }
             constexpr float kNonPreferredModePenalty = 0.95f;
             score *= kNonPreferredModePenalty;
         } else if (ascending && id == getMinRefreshRateByPolicyLocked()->getId()) {
-            ranking.emplace_front(ScoredFrameRate{frameRateMode, kScore});
+            frontIdx = ranking.size();
+            ranking.emplace_back(ScoredFrameRate{frameRateMode, kScore});
             return;
         }
 
@@ -1446,8 +1480,13 @@ auto RefreshRateSelector::rankFrameRates(std::optional<int> anchorGroupOpt,
         std::for_each(mPrimaryFrameRates.rbegin(), mPrimaryFrameRates.rend(), rankFrameRate);
     }
 
+    if (frontIdx && *frontIdx > 0) {
+        const auto offset = static_cast<std::ptrdiff_t>(*frontIdx);
+        std::rotate(ranking.begin(), ranking.begin() + offset, ranking.begin() + offset + 1);
+    }
+
     if (!ranking.empty() || !anchorGroupOpt) {
-        return {ranking.begin(), ranking.end()};
+        return ranking;
     }
 
     ALOGW("Can't find %s refresh rate by policy with the same mode group"
@@ -1827,30 +1866,11 @@ auto RefreshRateSelector::getIdleTimerAction() const -> KernelIdleTimerAction {
 }
 
 int RefreshRateSelector::getFrameRateDivisor(Fps displayRefreshRate, Fps layerFrameRate) {
-    // This calculation needs to be in sync with the java code
-    // in DisplayManagerService.getDisplayInfoForFrameRateOverride
-
-    // The threshold must be smaller than 0.001 in order to differentiate
-    // between the fractional pairs (e.g. 59.94 and 60).
-    constexpr float kThreshold = 0.0009f;
-    const auto numPeriods = displayRefreshRate.getValue() / layerFrameRate.getValue();
-    const auto numPeriodsRounded = std::round(numPeriods);
-    if (std::abs(numPeriods - numPeriodsRounded) > kThreshold) {
-        return 0;
-    }
-
-    return static_cast<int>(numPeriodsRounded);
+    return sf_rs_frame_rate_divisor(displayRefreshRate.getValue(), layerFrameRate.getValue());
 }
 
 bool RefreshRateSelector::isFractionalPairOrMultiple(Fps smaller, Fps bigger) {
-    if (isStrictlyLess(bigger, smaller)) {
-        return isFractionalPairOrMultiple(bigger, smaller);
-    }
-
-    const auto multiplier = std::round(bigger.getValue() / smaller.getValue());
-    constexpr float kCoef = 1000.f / 1001.f;
-    return isApproxEqual(bigger, Fps::fromValue(smaller.getValue() * multiplier / kCoef)) ||
-            isApproxEqual(bigger, Fps::fromValue(smaller.getValue() * multiplier * kCoef));
+    return sf_rs_is_fractional_pair_or_multiple(smaller.getValue(), bigger.getValue());
 }
 
 void RefreshRateSelector::dump(utils::Dumper& dumper) const {

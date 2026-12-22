@@ -9,23 +9,13 @@ package {
     default_applicable_licenses: ["frameworks_native_license"],
 }
 
-cc_binary {
+rust_binary {
     name: "bugreportz",
-
-    srcs: [
-        "bugreportz.cpp",
-        "main.cpp",
-    ],
-
-    cflags: [
-        "-Werror",
-        "-Wall",
-    ],
-
-    shared_libs: [
-        "libbase",
-        "libcutils",
-    ],
+    defaults: ["yasvara_hw_rust_defaults"],
+    prefer_rlib: true,
+    crate_name: "bugreportz",
+    edition: "2021",
+    srcs: ["rust/src/main.rs"],
 }
 
 // bugreportz_test

@@ -134,36 +134,51 @@ cc_library_headers {
 }
 
 //
-// Executable
+// Rust AIDL interface for installd daemon (Wave 2 Rust binary)
 //
 
-cc_binary {
-    name: "installd",
-    defaults: ["installd_defaults"],
-    srcs: ["installd.cpp"],
-
-    static_libs: ["libdiskusage"],
-
-    init_rc: ["installd.rc"],
-
-    product_variables: {
-        arc: {
-            exclude_srcs: [
-                "QuotaUtils.cpp",
-            ],
-            static_libs: [
-                "libarcdiskquota",
-                "arc_services_aidl",
-            ],
-            cflags: [
-                "-DUSE_ARC",
-            ],
+aidl_interface {
+    name: "installd_aidl_interface",
+    unstable: true,
+    local_include_dir: "binder",
+    srcs: [
+        "binder/**/*.aidl",
+    ],
+    backend: {
+        cpp: {
+            enabled: false,
+        },
+        java: {
+            enabled: false,
+        },
+        ndk: {
+            enabled: false,
+        },
+        rust: {
+            enabled: true,
         },
     },
+}
+
+//
+// Executable (Wave 2 Full Rust Binary — SM8735 NEON + HW CRC32C)
+//
+
+rust_binary {
+    name: "installd",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "installd",
+    edition: "2021",
+    srcs: ["rust/src/main.rs"],
+    init_rc: ["installd.rc"],
 
     // Needs to be wherever installd is as it's execed by
     // installd.
     required: ["migrate_legacy_obb_data"],
+
+    rustlibs: [
+        "libinstalld_service_rs",
+    ],
 }
 
 filegroup {

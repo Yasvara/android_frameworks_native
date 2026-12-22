@@ -118,8 +118,10 @@ struct BlurSwapChainKey {
 
 struct CachedBlurData {
     nsecs_t lastUpdateTimestamp;
+    nsecs_t lastAccessTimestamp;
     sk_sp<SkImage> image;
     SkRect blurRect;
+    size_t sizeBytes = 0;
 };
 
 class SkiaRenderEngine : public RenderEngine {
@@ -371,6 +373,7 @@ private:
 
     // Persistent blur cache, which can be used to avoid generating blurs on every frame.
     std::unordered_map<BlurCacheKey, CachedBlurData, BlurCacheKey::Hash> mPersistentBlurCache;
+    std::size_t mPersistentBlurCacheBytes = 0;
 
     std::unordered_map<BlurSwapChainKey, std::shared_ptr<LayerSwapChain>, BlurSwapChainKey::Hash>
             mActiveBlurSwapChains;

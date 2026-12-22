@@ -35,6 +35,7 @@
 #include <renderengine/ColorSpaces.h>
 #include <ui/DisplayMap.h>
 #include <ui/FloatRect.h>
+#include <surfaceflinger_rs.h>
 
 #include "DisplayHardware/HWC2.h"
 #include "DisplayHardware/Hal.h"
@@ -391,25 +392,15 @@ bool childOverlapsParentCornerRegion(const FloatRect& childCropRect,
         // overlap computation will return false.
         return true;
     }
-    // TODO(452272969): refactor to compute corner region in separate function
-    FloatRect parentCornerRegionTL(parentCropRect.left, parentCropRect.top,
-                                   parentCropRect.left + parentRadii.topLeft.x,
-                                   parentCropRect.top + parentRadii.topLeft.y);
-    FloatRect parentCornerRegionTR(parentCropRect.right - parentRadii.topRight.x,
-                                   parentCropRect.top, parentCropRect.right,
-                                   parentCropRect.top + parentRadii.topRight.y);
-    FloatRect parentCornerRegionBL(parentCropRect.left,
-                                   parentCropRect.bottom - parentRadii.bottomLeft.y,
-                                   parentCropRect.left + parentRadii.bottomLeft.x,
-                                   parentCropRect.bottom);
-    FloatRect parentCornerRegionBR(parentCropRect.right - parentRadii.bottomRight.x,
-                                   parentCropRect.bottom - parentRadii.bottomRight.y,
-                                   parentCropRect.right, parentCropRect.bottom);
-
-    return !childCropRect.intersect(parentCornerRegionTL).isEmpty() ||
-            !childCropRect.intersect(parentCornerRegionTR).isEmpty() ||
-            !childCropRect.intersect(parentCornerRegionBL).isEmpty() ||
-            !childCropRect.intersect(parentCornerRegionBR).isEmpty();
+    const SfFloatRect child{childCropRect.left, childCropRect.top, childCropRect.right,
+                            childCropRect.bottom};
+    const SfFloatRect parent{parentCropRect.left, parentCropRect.top, parentCropRect.right,
+                             parentCropRect.bottom};
+    const SfCornerRadii radii{parentRadii.topLeft.x,     parentRadii.topLeft.y,
+                              parentRadii.topRight.x,    parentRadii.topRight.y,
+                              parentRadii.bottomLeft.x,  parentRadii.bottomLeft.y,
+                              parentRadii.bottomRight.x, parentRadii.bottomRight.y};
+    return sf_rs_corners_overlap_mask(&child, &parent, &radii) != 0;
 }
 
 gui::CornerRadii getClippedClientRadii(const gui::CornerRadii& requestedRadii,
@@ -420,34 +411,20 @@ gui::CornerRadii getClippedClientRadii(const gui::CornerRadii& requestedRadii,
     zeroVec.x = 0.f;
     zeroVec.y = 0.f;
 
-    auto calculateClippedCorner = [&](const android::gui::Vec2& cornerRadius, float left, float top,
-                                      float right, float bottom) {
-        FloatRect cornerRegion(left, top, right, bottom);
-        return layerBounds.intersect(cornerRegion).isEmpty() ? zeroVec : cornerRadius;
-    };
+    const SfFloatRect bounds{layerBounds.left, layerBounds.top, layerBounds.right,
+                             layerBounds.bottom};
+    const SfFloatRect crop{layerCropRect.left, layerCropRect.top, layerCropRect.right,
+                           layerCropRect.bottom};
+    const SfCornerRadii radii{requestedRadii.topLeft.x,     requestedRadii.topLeft.y,
+                              requestedRadii.topRight.x,    requestedRadii.topRight.y,
+                              requestedRadii.bottomLeft.x,  requestedRadii.bottomLeft.y,
+                              requestedRadii.bottomRight.x, requestedRadii.bottomRight.y};
+    const uint8_t mask = sf_rs_corners_overlap_mask(&bounds, &crop, &radii);
 
-    // TODO(452272969): refactor to compute corner region in separate function
-    clippedRadii.topLeft =
-            calculateClippedCorner(requestedRadii.topLeft, layerCropRect.left, layerCropRect.top,
-                                   layerCropRect.left + requestedRadii.topLeft.x,
-                                   layerCropRect.top + requestedRadii.topLeft.y);
-
-    clippedRadii.topRight = calculateClippedCorner(requestedRadii.topRight,
-                                                   layerCropRect.right - requestedRadii.topRight.x,
-                                                   layerCropRect.top, layerCropRect.right,
-                                                   layerCropRect.top + requestedRadii.topRight.y);
-
-    clippedRadii.bottomLeft =
-            calculateClippedCorner(requestedRadii.bottomLeft, layerCropRect.left,
-                                   layerCropRect.bottom - requestedRadii.bottomLeft.y,
-                                   layerCropRect.left + requestedRadii.bottomLeft.x,
-                                   layerCropRect.bottom);
-
-    clippedRadii.bottomRight =
-            calculateClippedCorner(requestedRadii.bottomRight,
-                                   layerCropRect.right - requestedRadii.bottomRight.x,
-                                   layerCropRect.bottom - requestedRadii.bottomRight.y,
-                                   layerCropRect.right, layerCropRect.bottom);
+    clippedRadii.topLeft = (mask & 0x1u) ? requestedRadii.topLeft : zeroVec;
+    clippedRadii.topRight = (mask & 0x2u) ? requestedRadii.topRight : zeroVec;
+    clippedRadii.bottomLeft = (mask & 0x4u) ? requestedRadii.bottomLeft : zeroVec;
+    clippedRadii.bottomRight = (mask & 0x8u) ? requestedRadii.bottomRight : zeroVec;
 
     return clippedRadii;
 }
@@ -772,7 +749,7 @@ bool LayerSnapshotBuilder::tryFastUpdate(const Args& args) {
 void LayerSnapshotBuilder::updateSnapshots(const Args& args) {
     SFTRACE_NAME("UpdateSnapshots");
     mHasMirrorRequests = false;
-    LayerSnapshot rootSnapshot = args.rootSnapshot;
+    LayerSnapshot rootSnapshot = args.rootSnapshot ? *args.rootSnapshot : getRootSnapshot();
     if (args.parentCrop) {
         rootSnapshot.geomLayerBounds = *args.parentCrop;
     } else if (args.forceUpdate == ForceUpdateFlags::ALL || args.displayChanges) {
@@ -1247,7 +1224,8 @@ void LayerSnapshotBuilder::updateSnapshot(LayerSnapshot& snapshot, const Args& a
     snapshot.contentDirty |= bool(snapshot.clientChanges & layer_state_t::CONTENT_DIRTY);
     snapshot.isHiddenByPolicyFromParent = parentSnapshot.isHiddenByPolicyFromParent ||
             parentSnapshot.invalidTransform || requested.isHiddenByPolicy() ||
-            (args.excludeLayerIds.find(path.id) != args.excludeLayerIds.end()) ||
+            (args.excludeLayerIds != nullptr &&
+             args.excludeLayerIds->find(path.id) != args.excludeLayerIds->end()) ||
             (args.exclusionMask & requested.compositionFilterFlag);
     const bool forceUpdate = args.forceUpdate == ForceUpdateFlags::ALL ||
             snapshot.clientChanges & layer_state_t::eReparent ||
@@ -1647,15 +1625,25 @@ void LayerSnapshotBuilder::updateLayerBounds(LayerSnapshot& snapshot,
     }
     snapshot.geomInverseLayerTransform = snapshot.geomLayerTransform.get().inverse();
 
+    auto transformRectNeon = [](const ui::Transform& t, const FloatRect& r) -> FloatRect {
+        // ui::Transform::transform(vec2): x' = dsdx*x + dtdx*y + tx, y' = dtdy*x + dsdy*y + ty
+        const SfAffine2D mat{t.dsdx(), t.dtdx(), t.tx(), t.dtdy(), t.dsdy(), t.ty()};
+        const SfFloatRect in{r.left, r.top, r.right, r.bottom};
+        const SfFloatRect out = sf_rs_transform_rect_f32(&mat, &in);
+        return FloatRect(out.left, out.top, out.right, out.bottom);
+    };
+
+    const ui::Transform localInv = FlagManager::getInstance().mirror_with_crop()
+            ? snapshot.localTransformInverse
+            : snapshot.localTransform.inverse();
     if (parentSnapshot.geomLayerBounds.isUnbounded() && !requested.externalTexture &&
         !requested.renderCommandBufferFrameId) {
-        FloatRect transformedUnbounded = snapshot.localTransform.inverse().transform(
-                parentSnapshot.geomLayerBounds.toFloatRect());
+        FloatRect transformedUnbounded =
+                transformRectNeon(localInv, parentSnapshot.geomLayerBounds.toFloatRect());
         snapshot.geomLayerBounds.setUnboundedValue(transformedUnbounded);
         snapshot.geomLayerCrop.setUnboundedValue(transformedUnbounded);
     } else {
-        FloatRect parentBounds = parentSnapshot.geomLayerBounds;
-        parentBounds = snapshot.localTransform.inverse().transform(parentBounds);
+        FloatRect parentBounds = transformRectNeon(localInv, parentSnapshot.geomLayerBounds);
         snapshot.geomLayerBounds =
                 requested.externalTexture || requested.renderCommandBufferFrameId
                 ? snapshot.bufferSize.toFloatRect()
@@ -1673,7 +1661,7 @@ void LayerSnapshotBuilder::updateLayerBounds(LayerSnapshot& snapshot,
     snapshot.geomLayerBounds = snapshot.geomLayerBounds.intersect(snapshot.geomLayerCrop);
 
     snapshot.transformedBounds =
-            snapshot.geomLayerTransform.get().transform(snapshot.geomLayerBounds);
+            transformRectNeon(snapshot.geomLayerTransform.get(), snapshot.geomLayerBounds);
     const Rect geomLayerBoundsWithoutTransparentRegion =
             RequestedLayerState::reduce(Rect(snapshot.geomLayerBounds),
                                         requested.getTransparentRegion());

@@ -24,6 +24,7 @@
 #include "LayerInfo.h"
 
 #include <algorithm>
+#include <array>
 #include <utility>
 
 #include <android/native_window.h>
@@ -96,57 +97,36 @@ LayerInfo::Frequent LayerInfo::isFrequent(nsecs_t now) const {
         return {/* isFrequent */ false, /* clearHistory */ false, /* isConclusive */ true};
     }
 
-    // We check whether we can classify this layer as frequent or infrequent:
-    //  - frequent: a layer posted kFrequentLayerWindowSize within
-    //              kMaxPeriodForFrequentLayerNs of each other.
-    // -  infrequent: a layer posted kFrequentLayerWindowSize with longer
-    //                gaps than kFrequentLayerWindowSize.
-    // If we can't determine the layer classification yet, we return the last
-    // classification.
-    bool isFrequent = true;
-    bool isInfrequent = true;
-    int32_t smallDirtyCount = 0;
-    const auto n = mFrameTimes.size() - 1;
-    for (size_t i = 0; i < kFrequentLayerWindowSize - 1; i++) {
-        if (mFrameTimes[n - i].queueTime - mFrameTimes[n - i - 1].queueTime <
-            kMaxPeriodForFrequentLayerNs.count()) {
-            isInfrequent = false;
-            if (mFrameTimes[n - i].presentTime == 0 && mFrameTimes[n - i].isSmallDirty) {
-                smallDirtyCount++;
-            }
-        } else {
-            isFrequent = false;
-        }
+    std::array<SfFrameTimeDataPod, kFrequentLayerWindowSize> tail{};
+    const size_t start = mFrameTimes.size() - kFrequentLayerWindowSize;
+    for (size_t i = 0; i < kFrequentLayerWindowSize; ++i) {
+        const auto& ft = mFrameTimes[start + i];
+        tail[i] = SfFrameTimeDataPod{
+                .present_time_ns = ft.presentTime,
+                .queue_time_ns = ft.queueTime,
+                .pending_mode_change = ft.pendingModeChange,
+                .is_small_dirty = ft.isSmallDirty,
+                ._pad = {},
+        };
     }
 
-    // Vote the small dirty when a layer contains at least HISTORY_SIZE of small dirty updates.
-    bool isSmallDirty = false;
-    if (smallDirtyCount >= kNumSmallDirtyThreshold) {
-        if (mLastSmallDirtyCount >= HISTORY_SIZE) {
-            isSmallDirty = true;
-        } else {
-            mLastSmallDirtyCount++;
-        }
-    } else {
-        mLastSmallDirtyCount = 0;
-    }
+    const SfLayerFrequentInput input{
+            .now_ns = now,
+            .last_updated_time_ns = mLastUpdatedTime,
+            .active_threshold_ns = getActiveLayerThreshold(now),
+            .max_period_for_frequent_ns = kMaxPeriodForFrequentLayerNs.count(),
+            .total_frame_count = mFrameTimes.size(),
+            .is_frequency_conclusive = mIsFrequencyConclusive,
+            .last_refresh_rate_infrequent = mLastRefreshRate.infrequent,
+            .last_refresh_rate_animating = mLastRefreshRate.animating,
+            ._pad = {},
+            .last_small_dirty_count = mLastSmallDirtyCount,
+            ._pad2 = 0,
+    };
 
-    if (isFrequent || isInfrequent) {
-        // If the layer was previously inconclusive, we clear
-        // the history as indeterminate layers changed to frequent,
-        // and we should not look at the stale data.
-        return {isFrequent, isFrequent && !mIsFrequencyConclusive, /* isConclusive */ true,
-                isSmallDirty};
-    }
-
-    // If we can't determine whether the layer is frequent or not, we return
-    // the last known classification and mark the layer frequency as inconclusive.
-    isFrequent = !mLastRefreshRate.infrequent;
-
-    // If the layer was previously tagged as animating, we clear
-    // the history as it is likely the layer just changed its behavior,
-    // and we should not look at stale data.
-    return {isFrequent, isFrequent && mLastRefreshRate.animating, /* isConclusive */ false};
+    const SfLayerFrequentResult res = sf_rs_layer_is_frequent(tail.data(), tail.size(), &input);
+    mLastSmallDirtyCount = res.next_small_dirty_count;
+    return {res.is_frequent, res.clear_history, res.is_conclusive, res.is_small_dirty};
 }
 
 Fps LayerInfo::getFps(nsecs_t now) const {
@@ -234,73 +214,22 @@ nsecs_t LayerInfo::recentBurstDuration() const {
 }
 
 std::optional<nsecs_t> LayerInfo::calculateAverageFrameTime() const {
-    // Ignore frames captured during a mode change
-    const bool isDuringModeChange =
-            std::any_of(mFrameTimes.begin(), mFrameTimes.end(),
-                        [](const auto& frame) { return frame.pendingModeChange; });
-    if (isDuringModeChange) {
+    std::array<SfFrameTimeDataPod, HISTORY_SIZE> buf{};
+    const size_t n = std::min(mFrameTimes.size(), buf.size());
+    for (size_t i = 0; i < n; ++i) {
+        const auto& f = mFrameTimes[i];
+        buf[i] = {f.presentTime, f.queueTime, f.pendingModeChange, f.isSmallDirty, {}};
+    }
+    SfAvgFrameTimeResult res{};
+    const bool ok = sf_rs_layer_calc_avg_frame_time(
+            buf.data(), n, mLastRefreshRate.reported.isValid(), &res);
+    if (res.small_dirty_count > 0) {
+        SFTRACE_FORMAT_INSTANT("small dirty = %" PRIu32, res.small_dirty_count);
+    }
+    if (!ok || !res.has_value) {
         return std::nullopt;
     }
-
-    const bool isMissingPresentTime =
-            std::any_of(mFrameTimes.begin(), mFrameTimes.end(),
-                        [](auto frame) { return frame.presentTime == 0; });
-    if (isMissingPresentTime && !mLastRefreshRate.reported.isValid()) {
-        // If there are no presentation timestamps and we haven't calculated
-        // one in the past then we can't calculate the refresh rate
-        return std::nullopt;
-    }
-
-    // Calculate the average frame time based on presentation timestamps. If those
-    // doesn't exist, we look at the time the buffer was queued only. We can do that only if
-    // we calculated a refresh rate based on presentation timestamps in the past. The reason
-    // we look at the queue time is to handle cases where hwui attaches presentation timestamps
-    // when implementing render ahead for specific refresh rates. When hwui no longer provides
-    // presentation timestamps we look at the queue time to see if the current refresh rate still
-    // matches the content.
-
-    auto getFrameTime = isMissingPresentTime ? [](FrameTimeData data) { return data.queueTime; }
-                                             : [](FrameTimeData data) { return data.presentTime; };
-
-    nsecs_t totalDeltas = 0;
-    int numDeltas = 0;
-    int32_t smallDirtyCount = 0;
-    auto prevFrame = mFrameTimes.begin();
-    for (auto it = mFrameTimes.begin() + 1; it != mFrameTimes.end(); ++it) {
-        const auto currDelta = getFrameTime(*it) - getFrameTime(*prevFrame);
-        if (currDelta < kMinPeriodBetweenFrames) {
-            // Skip this frame, but count the delta into the next frame
-            continue;
-        }
-
-        // If this is a small area update, we don't want to consider it for calculating the average
-        // frame time. Instead, we let the bigger frame updates to drive the calculation.
-        if (it->isSmallDirty && currDelta < kMinPeriodBetweenSmallDirtyFrames) {
-            smallDirtyCount++;
-            continue;
-        }
-
-        prevFrame = it;
-
-        if (currDelta > kMaxPeriodBetweenFrames) {
-            // Skip this frame and the current delta.
-            continue;
-        }
-
-        totalDeltas += currDelta;
-        numDeltas++;
-    }
-
-    if (smallDirtyCount > 0) {
-        SFTRACE_FORMAT_INSTANT("small dirty = %" PRIu32, smallDirtyCount);
-    }
-
-    if (numDeltas == 0) {
-        return std::nullopt;
-    }
-
-    const auto averageFrameTime = static_cast<double>(totalDeltas) / static_cast<double>(numDeltas);
-    return static_cast<nsecs_t>(averageFrameTime);
+    return static_cast<nsecs_t>(res.average_ns);
 }
 
 std::optional<Fps> LayerInfo::calculateRefreshRateIfPossible(nsecs_t now) {
@@ -501,17 +430,20 @@ LayerInfo::RefreshRateHistory::makeHeuristicTraceTagData() const {
             .average = prefix + mName + suffix + "average"};
 }
 
+LayerInfo::RefreshRateHistory::RefreshRateHistory(const std::string& name)
+      : mName(name), mHistory(sf_rs_rr_history_new()) {}
+
+LayerInfo::RefreshRateHistory::~RefreshRateHistory() {
+    sf_rs_rr_history_free(mHistory);
+}
+
 void LayerInfo::RefreshRateHistory::clear() {
-    mRefreshRates.clear();
+    sf_rs_rr_history_clear(mHistory);
 }
 
 Fps LayerInfo::RefreshRateHistory::add(Fps refreshRate, nsecs_t now,
                                        const RefreshRateSelector& selector) {
-    mRefreshRates.push_back({refreshRate, now});
-    while (mRefreshRates.size() >= HISTORY_SIZE ||
-           now - mRefreshRates.front().timestamp > HISTORY_DURATION.count()) {
-        mRefreshRates.pop_front();
-    }
+    const SfRefreshRateStats stats = sf_rs_rr_history_add(mHistory, refreshRate.getValue(), now);
 
     if (CC_UNLIKELY(sTraceEnabled)) {
         if (!mHeuristicTraceTagData.has_value()) {
@@ -521,30 +453,25 @@ Fps LayerInfo::RefreshRateHistory::add(Fps refreshRate, nsecs_t now,
         SFTRACE_INT(mHeuristicTraceTagData->average.c_str(), refreshRate.getIntValue());
     }
 
-    return selectRefreshRate(selector);
+    return selectRefreshRate(selector, stats);
 }
 
-Fps LayerInfo::RefreshRateHistory::selectRefreshRate(const RefreshRateSelector& selector) const {
-    if (mRefreshRates.empty()) return Fps();
+Fps LayerInfo::RefreshRateHistory::selectRefreshRate(const RefreshRateSelector& selector,
+                                                     const SfRefreshRateStats& stats) const {
+    if (!stats.has_data) return Fps();
 
-    const auto [min, max] =
-            std::minmax_element(mRefreshRates.begin(), mRefreshRates.end(),
-                                [](const auto& lhs, const auto& rhs) {
-                                    return isStrictlyLess(lhs.refreshRate, rhs.refreshRate);
-                                });
-
-    const auto maxClosestRate = selector.findClosestKnownFrameRate(max->refreshRate);
-    const bool consistent = [&](Fps maxFps, Fps minFps) {
-        return maxFps.getValue() - minFps.getValue() < MARGIN_CONSISTENT_FPS;
-    }(max->refreshRate, min->refreshRate);
+    const Fps maxFps = Fps::fromValue(stats.max_fps);
+    const Fps minFps = Fps::fromValue(stats.min_fps);
+    const auto maxClosestRate = selector.findClosestKnownFrameRate(maxFps);
+    const bool consistent = stats.consistent;
 
     if (CC_UNLIKELY(sTraceEnabled)) {
         if (!mHeuristicTraceTagData.has_value()) {
             mHeuristicTraceTagData = makeHeuristicTraceTagData();
         }
 
-        SFTRACE_INT(mHeuristicTraceTagData->max.c_str(), max->refreshRate.getIntValue());
-        SFTRACE_INT(mHeuristicTraceTagData->min.c_str(), min->refreshRate.getIntValue());
+        SFTRACE_INT(mHeuristicTraceTagData->max.c_str(), maxFps.getIntValue());
+        SFTRACE_INT(mHeuristicTraceTagData->min.c_str(), minFps.getIntValue());
         SFTRACE_INT(mHeuristicTraceTagData->consistent.c_str(), consistent);
     }
 

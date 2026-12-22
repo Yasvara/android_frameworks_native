@@ -25,12 +25,48 @@ namespace {
 
 constexpr size_t kJankDataBatchSize = 50;
 
+SfJankDataPod toPod(const gui::JankData& d) {
+    return SfJankDataPod{
+            .frame_vsync_id = d.frameVsyncId,
+            .jank_type_legacy = d.jankTypeLegacy,
+            .jank_type = d.jankType,
+            .frame_interval_ns = d.frameIntervalNs,
+            .scheduled_app_frame_time_ns = d.scheduledAppFrameTimeNs,
+            .actual_app_frame_time_ns = d.actualAppFrameTimeNs,
+            .present_delay_ns = d.presentDelayNs,
+            .actual_present_delta_ns = d.actualPresentDeltaNs,
+            .jank_score = d.jankScore,
+            .desired_present_time_ns = d.desiredPresentTimeNs,
+            .present_time_ns = d.presentTimeNs,
+    };
+}
+
+gui::JankData fromPod(const SfJankDataPod& p) {
+    gui::JankData d;
+    d.frameVsyncId = p.frame_vsync_id;
+    d.jankTypeLegacy = p.jank_type_legacy;
+    d.jankType = p.jank_type;
+    d.frameIntervalNs = p.frame_interval_ns;
+    d.scheduledAppFrameTimeNs = p.scheduled_app_frame_time_ns;
+    d.actualAppFrameTimeNs = p.actual_app_frame_time_ns;
+    d.presentDelayNs = p.present_delay_ns;
+    d.actualPresentDeltaNs = p.actual_present_delta_ns;
+    d.jankScore = p.jank_score;
+    d.desiredPresentTimeNs = p.desired_present_time_ns;
+    d.presentTimeNs = p.present_time_ns;
+    return d;
+}
+
 } // anonymous namespace
 
 std::atomic<size_t> JankTracker::sListenerCount(0);
 std::atomic<bool> JankTracker::sCollectAllJankDataForTesting(false);
 
-JankTracker::~JankTracker() {}
+JankTracker::JankTracker() : mJankBatcher(sf_rs_jank_batcher_new(kJankDataBatchSize)) {}
+
+JankTracker::~JankTracker() {
+    sf_rs_jank_batcher_free(mJankBatcher);
+}
 
 void JankTracker::addJankListener(int32_t layerId, sp<IBinder> listener) {
     // Increment right away, so that if an onJankData call comes in before the background thread has
@@ -95,13 +131,26 @@ void JankTracker::onJankData(int32_t layerId, gui::JankData data) {
                     return;
                 }
 
-                tracker.mJankDataLock.lock();
-                tracker.mJankData[layerId].emplace_back(std::move(data));
-                size_t count = tracker.mJankData[layerId].size();
-                tracker.mJankDataLock.unlock();
+                const bool allowFlush = !sCollectAllJankDataForTesting;
+                const SfJankDataPod pod = toPod(data);
+                SfJankDataPod drained[kJankDataBatchSize];
+                int64_t maxVsync = 0;
+                size_t flushedCount = 0;
 
-                if (count >= kJankDataBatchSize && !sCollectAllJankDataForTesting) {
-                    tracker.doFlushJankData(layerId);
+                {
+                    const std::lock_guard<std::mutex> _l(tracker.mJankDataLock);
+                    flushedCount = sf_rs_jank_batcher_push(tracker.mJankBatcher, layerId, &pod,
+                                                           allowFlush, drained, kJankDataBatchSize,
+                                                           &maxVsync);
+                }
+
+                if (flushedCount > 0) {
+                    std::vector<gui::JankData> batch;
+                    batch.reserve(flushedCount);
+                    for (size_t i = 0; i < flushedCount; ++i) {
+                        batch.emplace_back(fromPod(drained[i]));
+                    }
+                    tracker.dispatchJankData(layerId, std::move(batch), maxVsync);
                 }
             }});
 }
@@ -122,7 +171,11 @@ void JankTracker::addJankListenerLocked(int32_t layerId, sp<IBinder> listener) {
 void JankTracker::doFlushJankData(int32_t layerId) {
     std::vector<gui::JankData> jankData;
     int64_t maxVsync = transferAvailableJankData(layerId, jankData);
+    dispatchJankData(layerId, std::move(jankData), maxVsync);
+}
 
+void JankTracker::dispatchJankData(int32_t layerId, std::vector<gui::JankData>&& jankData,
+                                   int64_t maxVsync) {
     std::vector<sp<IBinder>> toSend;
 
     mLock.lock();
@@ -166,14 +219,27 @@ void JankTracker::markJankListenerForRemovalLocked(int32_t layerId, sp<IBinder> 
 int64_t JankTracker::transferAvailableJankData(int32_t layerId,
                                                std::vector<gui::JankData>& outJankData) {
     const std::lock_guard<std::mutex> _l(mJankDataLock);
+    const size_t pending = sf_rs_jank_batcher_pending_len(mJankBatcher, layerId);
+    if (pending == 0) {
+        return 0;
+    }
+
     int64_t maxVsync = 0;
-    auto it = mJankData.find(layerId);
-    if (it != mJankData.end()) {
-        for (auto& jankData : it->second) {
-            maxVsync = std::max(jankData.frameVsyncId, maxVsync);
-            outJankData.emplace_back(std::move(jankData));
+    if (pending <= kJankDataBatchSize) {
+        SfJankDataPod buf[kJankDataBatchSize];
+        const size_t n = sf_rs_jank_batcher_drain(mJankBatcher, layerId, buf, pending, &maxVsync);
+        outJankData.reserve(outJankData.size() + n);
+        for (size_t i = 0; i < n; ++i) {
+            outJankData.emplace_back(fromPod(buf[i]));
         }
-        mJankData.erase(it);
+    } else {
+        std::vector<SfJankDataPod> buf(pending);
+        const size_t n =
+                sf_rs_jank_batcher_drain(mJankBatcher, layerId, buf.data(), pending, &maxVsync);
+        outJankData.reserve(outJankData.size() + n);
+        for (size_t i = 0; i < n; ++i) {
+            outJankData.emplace_back(fromPod(buf[i]));
+        }
     }
     return maxVsync;
 }
@@ -196,7 +262,7 @@ void JankTracker::clearAndStartCollectingAllJankDataForTesting() {
     // Clear all past tracked jank data.
     JankTracker& tracker = getInstance();
     const std::lock_guard<std::mutex> _l(tracker.mJankDataLock);
-    tracker.mJankData.clear();
+    sf_rs_jank_batcher_clear(tracker.mJankBatcher);
 
     // Pretend there's at least one listener.
     sListenerCount++;
@@ -208,9 +274,18 @@ std::vector<gui::JankData> JankTracker::getCollectedJankDataForTesting(int32_t l
     const std::lock_guard<std::mutex> _l(tracker.mJankDataLock);
 
     std::vector<gui::JankData> result;
-    auto it = tracker.mJankData.find(layerId);
-    if (it != tracker.mJankData.end()) {
-        result = it->second;
+    const size_t pending = sf_rs_jank_batcher_pending_len(tracker.mJankBatcher, layerId);
+    if (pending > 0) {
+        std::vector<SfJankDataPod> buf(pending);
+        int64_t maxVsync = 0;
+        const size_t n = sf_rs_jank_batcher_drain(tracker.mJankBatcher, layerId, buf.data(),
+                                                  pending, &maxVsync);
+        result.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            result.emplace_back(fromPod(buf[i]));
+            sf_rs_jank_batcher_push(tracker.mJankBatcher, layerId, &buf[i], false, nullptr, 0,
+                                    nullptr);
+        }
     }
 
     return result;
@@ -224,7 +299,7 @@ void JankTracker::clearAndStopCollectingAllJankDataForTesting() {
     // Clear all tracked jank data.
     JankTracker& tracker = getInstance();
     const std::lock_guard<std::mutex> _l(tracker.mJankDataLock);
-    tracker.mJankData.clear();
+    sf_rs_jank_batcher_clear(tracker.mJankBatcher);
 }
 
 void JankTracker::resetForTesting() {
@@ -240,7 +315,7 @@ void JankTracker::resetForTesting() {
     }
     {
         const std::lock_guard<std::mutex> _l(tracker.mJankDataLock);
-        tracker.mJankData.clear();
+        sf_rs_jank_batcher_clear(tracker.mJankBatcher);
     }
 }
 

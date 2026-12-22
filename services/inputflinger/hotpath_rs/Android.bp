@@ -1,0 +1,36 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_team: "trendy_team_input_framework",
+    default_applicable_licenses: ["frameworks_native_license"],
+}
+
+cc_library_headers {
+    name: "libinputflinger_hotpath_rs_headers",
+    host_supported: true,
+    export_include_dirs: ["include"],
+    visibility: [
+        "//frameworks/native/services/inputflinger:__subpackages__",
+    ],
+}
+
+rust_ffi_static {
+    name: "libinputflinger_hotpath_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    edition: "2024",
+    crate_name: "inputflinger_hotpath_rs",
+    srcs: ["src/lib.rs"],
+    host_supported: true,
+    visibility: [
+        "//frameworks/native/services/inputflinger:__subpackages__",
+    ],
+}
+
+rust_test_host {
+    name: "libinputflinger_hotpath_rs_test",
+    crate_name: "inputflinger_hotpath_rs_test",
+    srcs: ["src/lib.rs"],
+    edition: "2024",
+    test_suites: ["general-tests"],
+}

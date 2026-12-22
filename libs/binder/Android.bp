@@ -643,6 +643,11 @@ cc_library {
                 enabled: false,
             },
         },
+        android_arm64: {
+            whole_static_libs: ["libyasvara_binder_core"],
+            cflags: ["-DYASVARA_BINDER_RUST_CORE=1"],
+            local_include_dirs: ["hotpath_rs/include"],
+        },
         darwin: {
             enabled: false,
         },

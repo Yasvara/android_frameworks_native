@@ -36,11 +36,11 @@ public:
                               ui::Dataspace srcDataspace);
 
 private:
-    sk_sp<SkShader> generateLutShader(sk_sp<SkShader> input, const std::vector<float>& buffers,
-                                      const int32_t offset, const int32_t length,
-                                      const int32_t dimension, const int32_t size,
-                                      const int32_t samplingKey, ui::Dataspace srcDataspace,
-                                      float normalizeScalar);
+    sk_sp<SkShader> generateLutShader(sk_sp<SkShader> input, const float* buffers,
+                                      size_t maxEndOffset, const int32_t offset,
+                                      const int32_t length, const int32_t dimension,
+                                      const int32_t size, const int32_t samplingKey,
+                                      ui::Dataspace srcDataspace, float normalizeScalar);
     sk_sp<SkRuntimeEffect> mEffect;
     std::unique_ptr<SkRuntimeShaderBuilder> mBuilder;
 };

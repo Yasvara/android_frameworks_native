@@ -1,0 +1,19 @@
+[package]
+name = "sensorservice_rs"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[features]
+default = []
+yasvara_hw = []
+binder_bridge = []
+fusion_ffi = []
+
+[lib]
+name = "sensorservice_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sensorservice"
+path = "src/main.rs"

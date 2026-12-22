@@ -127,14 +127,16 @@ prebuilt_etc {
     filename_from_src: true,
 }
 
-cc_binary {
+rust_binary {
     name: "dumpstate",
-    defaults: ["dumpstate_defaults"],
-    srcs: [
-        "DumpPool.cpp",
-        "TaskQueue.cpp",
-        "dumpstate.cpp",
-        "main.cpp",
+    defaults: ["yasvara_hw_rust_defaults"],
+    prefer_rlib: true,
+    crate_name: "dumpstate",
+    edition: "2024",
+    srcs: ["rust/src/main.rs"],
+    shared_libs: [
+        "libbinder_ndk",
+        "libz",
     ],
     required: [
         "alloctop",

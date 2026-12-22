@@ -16,18 +16,33 @@
 
 #pragma once
 
-#include <set>
-#include <unordered_map>
-#include <unordered_set>
+#include <cstdint>
 #include <vector>
+
+#include <surfaceflinger_rs.h>
 
 namespace android::adpf {
 
 // Maintains a bi-directional mapping between ADPF Session IDs and SurfaceFlinger Layer IDs.
-// This allows querying which layers are monitored by a given ADPF session and which ADPF sessions
-// monitor a given SurfaceFlinger layer.
+// Backed by a flat Rust + NEON128 `SfSessionLayerMap` to avoid std::unordered_map node chasing.
 class SessionLayerMap {
 public:
+    SessionLayerMap() : mMap(sf_rs_session_layer_map_new()) {}
+    ~SessionLayerMap() { sf_rs_session_layer_map_free(mMap); }
+
+    SessionLayerMap(const SessionLayerMap&) = delete;
+    SessionLayerMap& operator=(const SessionLayerMap&) = delete;
+
+    SessionLayerMap(SessionLayerMap&& other) noexcept : mMap(other.mMap) { other.mMap = nullptr; }
+    SessionLayerMap& operator=(SessionLayerMap&& other) noexcept {
+        if (this != &other) {
+            sf_rs_session_layer_map_free(mMap);
+            mMap = other.mMap;
+            other.mMap = nullptr;
+        }
+        return *this;
+    }
+
     // Inform the SessionLayerMap about dead sessions
     void notifySessionsDied(const std::vector<int32_t>& sessions);
     // Inform the SessionLayerMap about dead layers
@@ -44,12 +59,7 @@ public:
     bool isIdle() const;
 
 private:
-    void unbindSessionFromLayer(const int32_t layerId, const int32_t sessionId);
-    void unbindLayerFromSession(const int32_t layerId, const int32_t sessionId);
-
-    std::unordered_map<int32_t, std::vector<int32_t>> mSessionToLayers;
-    std::unordered_map<int32_t, std::vector<int32_t>> mLayerToSessions;
-    std::vector<int32_t> mUpdatedLayers;
+    SfSessionLayerMap* mMap = nullptr;
 };
 
 } // namespace android::adpf

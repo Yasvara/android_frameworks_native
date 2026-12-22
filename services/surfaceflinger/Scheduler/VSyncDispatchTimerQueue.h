@@ -144,8 +144,9 @@ private:
     VSyncDispatchTimerQueue& operator=(const VSyncDispatchTimerQueue&) = delete;
 
     // The static capacity was chosen to exceed the expected number of callbacks.
-    using CallbackMap =
-            ftl::SmallMap<CallbackToken, std::shared_ptr<VSyncDispatchTimerQueueEntry>, 5>;
+    static constexpr size_t kInlineCallbackCapacity = 5;
+    using CallbackMap = ftl::SmallMap<CallbackToken, std::shared_ptr<VSyncDispatchTimerQueueEntry>,
+                                      kInlineCallbackCapacity>;
 
     void timerCallback();
     void setTimer(nsecs_t, nsecs_t) REQUIRES(mMutex);
@@ -153,7 +154,8 @@ private:
     void rearmTimerSkippingUpdateFor(nsecs_t now, CallbackMap::const_iterator skipUpdate)
             REQUIRES(mMutex);
     void cancelTimer() REQUIRES(mMutex);
-    std::optional<ScheduleResult> scheduleLocked(CallbackToken, ScheduleTiming) REQUIRES(mMutex);
+    std::optional<ScheduleResult> scheduleLocked(CallbackMap::iterator it, ScheduleTiming)
+            REQUIRES(mMutex);
 
     std::mutex mutable mMutex;
 
@@ -167,6 +169,7 @@ private:
     nsecs_t const mTimerSlack;
     nsecs_t const mMinVsyncDistance;
     const bool mRecomputeVsyncBeforeDispatch;
+    const std::function<void()> mTimerCallback;
 
     CallbackToken mCallbackToken GUARDED_BY(mMutex);
 

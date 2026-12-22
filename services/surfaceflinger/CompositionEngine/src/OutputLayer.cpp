@@ -43,6 +43,7 @@
 
 #include <com_android_graphics_libgui_flags.h>
 #include <renderengine/ColorSpaces.h>
+#include <surfaceflinger_rs.h>
 
 #include "include/core/SkBitmap.h"
 
@@ -265,23 +266,17 @@ void OutputLayer::setHwcLayer(std::shared_ptr<HWC2::Layer> hwcLayer) {
 }
 
 namespace {
-inline float snapNearInt(float v) {
-    const float r = std::round(v);
-    return (std::fabs(v - r) < 1e-4f) ? r : v;
+inline SfAffine2D toSfAffine2D(const ui::Transform& t) {
+    // ui::Transform::transform(vec2) computes:
+    //   x' = m[0][0]*x + m[1][0]*y + m[2][0] = dsdx()*x + dtdx()*y + tx()
+    //   y' = m[0][1]*x + m[1][1]*y + m[2][1] = dtdy()*x + dsdy()*y + ty()
+    return SfAffine2D{t.dsdx(), t.dtdx(), t.tx(), t.dtdy(), t.dsdy(), t.ty()};
 }
-
-inline FloatRect transformFloatRect(const FloatRect& r, uint32_t xform, float width, float height) {
-    FloatRect result = r;
-    if (xform & HAL_TRANSFORM_FLIP_H) {
-        result = FloatRect(width - result.right, result.top, width - result.left, result.bottom);
-    }
-    if (xform & HAL_TRANSFORM_FLIP_V) {
-        result = FloatRect(result.left, height - result.bottom, result.right, height - result.top);
-    }
-    if (xform & HAL_TRANSFORM_ROT_90) {
-        result = FloatRect(height - result.bottom, result.left, height - result.top, result.right);
-    }
-    return result;
+inline SfFloatRect toSfFloatRect(const FloatRect& r) {
+    return SfFloatRect{r.left, r.top, r.right, r.bottom};
+}
+inline FloatRect fromSfFloatRect(const SfFloatRect& r) {
+    return FloatRect(r.left, r.top, r.right, r.bottom);
 }
 } // namespace
 
@@ -293,31 +288,19 @@ FloatRect OutputLayer::calculateInitialCrop() const {
     // if there are no window scaling involved, this operation will map to full
     // pixels in the buffer.
 
-    FloatRect activeCropFloat = (FlagManager::getInstance().disable_transparent_region_hint())
+    const FloatRect activeCropFloat = (FlagManager::getInstance().disable_transparent_region_hint())
             ? layerState.geomLayerBounds
             : reduce(layerState.geomLayerBounds, layerState.transparentRegionHint);
 
     const Rect& viewport = getOutput().getState().layerStackSpace.getContent();
-    const ui::Transform& layerTransform = layerState.geomLayerTransform.get();
-    const ui::Transform& inverseLayerTransform = layerState.geomInverseLayerTransform;
-    // Transform to screen space.
-    activeCropFloat = layerTransform.transform(activeCropFloat);
-    activeCropFloat = activeCropFloat.intersect(viewport.toFloatRect());
-    // Back to layer space to work with the content crop.
-    activeCropFloat = inverseLayerTransform.transform(activeCropFloat);
+    const SfAffine2D layerMat = toSfAffine2D(layerState.geomLayerTransform.get());
+    const SfAffine2D invLayerMat = toSfAffine2D(layerState.geomInverseLayerTransform);
+    const SfFloatRect initialBounds = toSfFloatRect(activeCropFloat);
+    const SfFloatRect viewportRect = toSfFloatRect(viewport.toFloatRect());
+    const SfFloatRect bufferRect = toSfFloatRect(layerState.geomBufferSize.toFloatRect());
 
-    // Preserve floating-point sub-pixel crop accuracy so DEVICE (HWC/QSEED3) matches
-    // CLIENT (RenderEngine) without a +/-0.5px jump on composition transitions.
-    // Snap tiny inverse-transform epsilon noise back to exact integers so 1:1 layers stay integral.
-    FloatRect activeCrop = activeCropFloat.intersect(layerState.geomBufferSize.toFloatRect());
-    if (activeCrop.isEmpty()) {
-        return {};
-    }
-    activeCrop.left = snapNearInt(activeCrop.left);
-    activeCrop.top = snapNearInt(activeCrop.top);
-    activeCrop.right = snapNearInt(activeCrop.right);
-    activeCrop.bottom = snapNearInt(activeCrop.bottom);
-    return activeCrop;
+    return fromSfFloatRect(sf_rs_output_layer_initial_crop(
+            &initialBounds, &layerMat, &invLayerMat, &viewportRect, &bufferRect));
 }
 
 FloatRect OutputLayer::calculateOutputSourceCrop(uint32_t internalDisplayRotationFlags) const {
@@ -376,25 +359,12 @@ FloatRect OutputLayer::calculateOutputSourceCrop(uint32_t internalDisplayRotatio
         }
         std::swap(winWidth, winHeight);
     }
-    const FloatRect winCrop =
-            transformFloatRect(activeCrop, invTransform, static_cast<float>(bufferSize.getWidth()),
-                               static_cast<float>(bufferSize.getHeight()));
-
-    // below, crop is intersected with winCrop expressed in crop's coordinate space
-    const float xScale = crop.getWidth() / float(winWidth);
-    const float yScale = crop.getHeight() / float(winHeight);
-
-    const float insetLeft = winCrop.left * xScale;
-    const float insetTop = winCrop.top * yScale;
-    const float insetRight = (winWidth - winCrop.right) * xScale;
-    const float insetBottom = (winHeight - winCrop.bottom) * yScale;
-
-    crop.left += insetLeft;
-    crop.top += insetTop;
-    crop.right -= insetRight;
-    crop.bottom -= insetBottom;
-
-    return crop;
+    const SfFloatRect sfContentCrop = toSfFloatRect(crop);
+    const SfFloatRect sfActiveCrop = toSfFloatRect(activeCrop);
+    return fromSfFloatRect(sf_rs_output_layer_source_crop(
+            &sfContentCrop, &sfActiveCrop, invTransform,
+            static_cast<float>(bufferSize.getWidth()), static_cast<float>(bufferSize.getHeight()),
+            static_cast<float>(winWidth), static_cast<float>(winHeight)));
 }
 
 Rect OutputLayer::calculateOutputDisplayFrame() const {

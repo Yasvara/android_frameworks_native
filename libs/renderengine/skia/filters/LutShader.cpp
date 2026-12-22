@@ -28,6 +28,7 @@
 #include <ui/HdrRenderTypeUtils.h>
 
 #include <renderengine/ColorSpaces.h>
+#include <yasvara_compositor_ffi.h>
 #include "RuntimeEffectManager.h"
 
 using aidl::android::hardware::graphics::composer3::LutProperties;
@@ -168,56 +169,41 @@ LutShader::LutShader(RuntimeEffectManager& effectManager) {
     mEffect = effectManager.mKnownEffects[kLutEffect];
 }
 
-sk_sp<SkShader> LutShader::generateLutShader(sk_sp<SkShader> input,
-                                             const std::vector<float>& buffers,
-                                             const int32_t offset, const int32_t length,
-                                             const int32_t dimension, const int32_t size,
-                                             const int32_t samplingKey, ui::Dataspace srcDataspace,
-                                             float normalizeScalar) {
+sk_sp<SkShader> LutShader::generateLutShader(sk_sp<SkShader> input, const float* buffers,
+                                             size_t maxEndOffset, const int32_t offset,
+                                             const int32_t length, const int32_t dimension,
+                                             const int32_t size, const int32_t samplingKey,
+                                             ui::Dataspace srcDataspace, float normalizeScalar) {
     SFTRACE_NAME("lut shader");
-    std::vector<half> buffer(length * 4); // 4 is for RGBA
-    auto d = static_cast<LutProperties::Dimension>(dimension);
-    if (d == LutProperties::Dimension::ONE_D) {
-        auto it = buffers.begin() + offset;
-        std::generate(buffer.begin(), buffer.end(), [it, i = 0]() mutable {
-            float val = (i++ % 4 == 0) ? *it++ : 0.0f;
-            return half(val);
-        });
-    } else {
-        for (int i = 0; i < length; i++) {
-            buffer[i * 4] = half(buffers[offset + i]);
-            buffer[i * 4 + 1] = half(buffers[offset + length + i]);
-            buffer[i * 4 + 2] = half(buffers[offset + length * 2 + i]);
-            buffer[i * 4 + 3] = half(0);
-        }
+    if (offset < 0 || length <= 0) {
+        ALOGW("Invalid LUT offset/length (%d, %d), skip this Lut!", offset, length);
+        return input;
     }
-    /**
-     * 1D Lut RGB/MAX_RGB
-     * (R0, 0, 0, 0)
-     * (R1, 0, 0, 0)
-     * ...
-     * (R_length-1, 0, 0, 0)
-     *
-     * 1D Lut CIE_Y
-     * (Y0, 0, 0, 0)
-     * (Y1, 0, 0, 0)
-     * ...
-     * (Y_length-1, 0, 0, 0)
-     *
-     * 3D Lut MAX_RGB
-     * (R0, G0, B0, 0)
-     * (R1, G1, B1, 0)
-     * ...
-     * (R_length-1, G_length-1, B_length-1, 0)
-     */
+    const size_t uOffset = static_cast<size_t>(offset);
+    const size_t uLength = static_cast<size_t>(length);
+    auto d = static_cast<LutProperties::Dimension>(dimension);
+    const size_t requiredElems =
+            (d == LutProperties::Dimension::ONE_D) ? uLength : (uLength * 3);
+    if (uOffset > maxEndOffset || requiredElems > maxEndOffset - uOffset) {
+        ALOGW("LUT range out of bounds, skip this Lut!");
+        return input;
+    }
+
     SkImageInfo info = SkImageInfo::Make(length /* the number of rgba */, 1, kRGBA_F16_SkColorType,
                                          kPremul_SkAlphaType);
     SkBitmap bitmap;
-    bitmap.allocPixels(info);
-    if (!bitmap.installPixels(info, buffer.data(), info.minRowBytes())) {
-        ALOGW("bitmap.installPixels failed, skip this Lut!");
+    if (!bitmap.tryAllocPixels(info)) {
+        ALOGW("bitmap.tryAllocPixels failed, skip this Lut!");
         return input;
     }
+    auto* dst = reinterpret_cast<uint16_t*>(bitmap.getPixels());
+    if (d == LutProperties::Dimension::ONE_D) {
+        yasvara_lut_pack_1d_f32_to_rgba_f16(buffers + uOffset, uLength, dst);
+    } else {
+        yasvara_lut_pack_3d_f32_to_rgba_f16(buffers + uOffset, buffers + uOffset + uLength,
+                                            buffers + uOffset + uLength * 2, uLength, dst);
+    }
+    bitmap.setImmutable();
 
     sk_sp<SkImage> lutImage = SkImages::RasterFromBitmap(bitmap);
     if (!lutImage) {
@@ -275,15 +261,19 @@ sk_sp<SkShader> LutShader::lutShader(sk_sp<SkShader>& input,
 
     size_t bufferSize = static_cast<size_t>(ashmem_get_size_region(fd.get()));
 
-    std::vector<float> buffers;
-    // decode the shared memory of luts
+    // Zero-copy mmap of LUT shared memory (no std::vector<float> heap copy).
     float* ptr = (float*)mmap(NULL, bufferSize, PROT_READ, MAP_SHARED, fd.get(), 0);
     if (ptr == MAP_FAILED) {
         ALOGW("mmap failed when decoding displayLuts");
         return input;
     }
-    buffers = std::vector<float>(ptr, ptr + maxEndOffset);
-    munmap(ptr, bufferSize);
+    struct MmapGuard {
+        void* addr;
+        size_t size;
+        ~MmapGuard() { munmap(addr, size); }
+    } mmapGuard{ptr, bufferSize};
+
+    const size_t mappedFloats = std::min(maxEndOffset, bufferSize / sizeof(float));
 
     for (size_t i = 0; i < offsets.size(); i++) {
         size_t elementsNeededPerChannel = lutProperties[i].getElementsNeededPerChannel();
@@ -292,7 +282,7 @@ sk_sp<SkShader> LutShader::lutShader(sk_sp<SkShader>& input,
             return input;
         }
         const float normalizeScalar = i == 0 ? getSdrRelativeScaleFactor(srcDataspace) : 1.0f;
-        input = generateLutShader(input, buffers, offsets[i], elementsNeededPerChannel,
+        input = generateLutShader(input, ptr, mappedFloats, offsets[i], elementsNeededPerChannel,
                                   lutProperties[i].dimension, lutProperties[i].size,
                                   lutProperties[i].samplingKey, srcDataspace, normalizeScalar);
     }

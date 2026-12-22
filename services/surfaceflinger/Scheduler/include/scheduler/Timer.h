@@ -17,6 +17,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -75,7 +76,7 @@ private:
 
     std::function<void()> mCallback GUARDED_BY(mMutex);
     bool mExpectingCallback GUARDED_BY(mMutex) = false;
-    DebugState mDebugState GUARDED_BY(mMutex);
+    std::atomic<DebugState> mDebugState{DebugState::Reset};
 };
 
 } // namespace android::scheduler

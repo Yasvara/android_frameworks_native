@@ -38,6 +38,8 @@
 #include <com_android_input_flags.h>
 #include <cutils/properties.h>
 #include <ftl/enum.h>
+#include <ftl/small_vector.h>
+#include <input_hotpath_rs.h>
 #include <log/log.h>
 #include <statslog_input.h>
 #include <utils/Trace.h>
@@ -148,10 +150,10 @@ constexpr nsecs_t NANOS_PER_MS = 1000000;
 
 // Latency added during resampling.  A few milliseconds doesn't hurt much but
 // reduces the impact of mispredicted touch positions.
-const std::chrono::duration RESAMPLE_LATENCY = 4ms;
+const std::chrono::duration RESAMPLE_LATENCY = 2000us;
 
 // Minimum time difference between consecutive samples before attempting to resample.
-const nsecs_t RESAMPLE_MIN_DELTA = 1 * NANOS_PER_MS;
+const nsecs_t RESAMPLE_MIN_DELTA = 500 * 1000;
 
 // Maximum time difference between consecutive samples before attempting to resample
 // by extrapolation.
@@ -159,7 +161,7 @@ const nsecs_t RESAMPLE_MAX_DELTA = 20 * NANOS_PER_MS;
 
 // Maximum time to predict forward from the last known state, to avoid predicting too
 // far into the future.  This time is further bounded by 50% of the last time delta.
-const nsecs_t RESAMPLE_MAX_PREDICTION = 6 * NANOS_PER_MS;
+const nsecs_t RESAMPLE_MAX_PREDICTION = 4 * NANOS_PER_MS;
 
 /**
  * System property for enabling / disabling touch resampling.
@@ -172,10 +174,6 @@ const nsecs_t RESAMPLE_MAX_PREDICTION = 6 * NANOS_PER_MS;
  * Resampling is enabled by default.
  */
 const char* PROPERTY_RESAMPLING_ENABLED = "ro.input.resampling";
-
-inline float lerp(float a, float b, float alpha) {
-    return a + alpha * (b - a);
-}
 
 inline bool isPointerEvent(int32_t source) {
     return (source & AINPUT_SOURCE_CLASS_POINTER) == AINPUT_SOURCE_CLASS_POINTER;
@@ -219,11 +217,15 @@ InputConsumer::InputConsumer(std::unique_ptr<InputChannel> channel, bool enableT
         mLifetimeTraceCookie(
                 static_cast<int32_t>(reinterpret_cast<std::uintptr_t>(this) & 0xFFFFFFFF)),
         mMsgDeferred(false),
+        mSeqChains(input_rs_seq_chains_new()),
+        mConsumeTimes(input_rs_consume_times_new()),
         mJankTracker(std::format("InputConsumer[{}]", mChannel->getName())) {
     ATRACE_ASYNC_BEGIN(mLifetimeTraceTag.c_str(), /*cookie=*/mLifetimeTraceCookie);
 }
 
 InputConsumer::~InputConsumer() {
+    input_rs_seq_chains_free(mSeqChains);
+    input_rs_consume_times_free(mConsumeTimes);
     ATRACE_ASYNC_END(mLifetimeTraceTag.c_str(), /*cookie=*/mLifetimeTraceCookie);
 }
 
@@ -261,8 +263,8 @@ InputConsumer::ConsumeResult InputConsumer::consume(InputEventFactoryInterface* 
             std::expected<InputMessage, status_t> result = mChannel->receiveMessage();
             if (result.has_value()) {
                 mMsg = std::move(result.value());
-                const auto [_, inserted] =
-                        mConsumeTimes.emplace(mMsg.header.seq, systemTime(SYSTEM_TIME_MONOTONIC));
+                const bool inserted = input_rs_consume_times_insert(
+                        mConsumeTimes, mMsg.header.seq, systemTime(SYSTEM_TIME_MONOTONIC));
                 LOG_ALWAYS_FATAL_IF(!inserted, "Already have a consume time for seq=%" PRIu32,
                                     mMsg.header.seq);
 
@@ -461,7 +463,18 @@ status_t InputConsumer::consumeBatch(InputEventFactoryInterface* factory, nsecs_
         }
 
         nsecs_t sampleTime = frameTime;
-        if (mResampleTouch) {
+        // Skip RESAMPLE_LATENCY (2 ms) & resampling for ultra-high-rate streams (>2000 Hz)
+        // where consecutive sample deltas are below RESAMPLE_MIN_DELTA (500 us).
+        bool highRateNoResample = false;
+        if (mResampleTouch && batch.samples.size() >= 2) {
+            const nsecs_t span = batch.samples.back().body.motion.eventTime -
+                    batch.samples.front().body.motion.eventTime;
+            if (span >= 0 &&
+                span < static_cast<nsecs_t>(batch.samples.size() - 1) * RESAMPLE_MIN_DELTA) {
+                highRateNoResample = true;
+            }
+        }
+        if (mResampleTouch && !highRateNoResample) {
             sampleTime -= std::chrono::nanoseconds(RESAMPLE_LATENCY).count();
         }
         ssize_t split = findSampleNoLaterThan(batch, sampleTime);
@@ -477,7 +490,7 @@ status_t InputConsumer::consumeBatch(InputEventFactoryInterface* factory, nsecs_
         } else {
             next = &batch.samples[0];
         }
-        if (!result && mResampleTouch) {
+        if (!result && mResampleTouch && !highRateNoResample) {
             resampleTouchState(sampleTime, static_cast<MotionEvent*>(*outEvent), next);
         }
         return result;
@@ -499,10 +512,7 @@ status_t InputConsumer::consumeSamples(InputEventFactoryInterface* factory, Batc
         mJankTracker.processConsumedMotion(msg.body.motion);
 
         if (i) {
-            SeqChain seqChain;
-            seqChain.seq = msg.header.seq;
-            seqChain.chain = chain;
-            mSeqChains.push_back(seqChain);
+            input_rs_seq_chains_push(mSeqChains, msg.header.seq, chain);
             addSample(*motionEvent, msg);
         } else {
             initializeMotionEvent(*motionEvent, msg);
@@ -665,53 +675,30 @@ void InputConsumer::resampleTouchState(nsecs_t sampleTime, MotionEvent* event,
     }
 
     // Find the data to use for resampling.
-    const History* other;
+    const History* other = nullptr;
     History future;
-    float alpha;
+    bool isFuture = false;
     if (next) {
-        // Interpolate between current sample and future sample.
-        // So current->eventTime <= sampleTime <= future.eventTime.
         future.initializeFrom(*next);
         other = &future;
-        nsecs_t delta = future.eventTime - current->eventTime;
-        if (delta < RESAMPLE_MIN_DELTA) {
-            ALOGD_IF(debugResampling(), "Not resampled, delta time is too small: %" PRId64 " ns.",
-                     delta);
-            return;
-        }
-        alpha = float(sampleTime - current->eventTime) / delta;
+        isFuture = true;
     } else if (touchState.historySize >= 2) {
-        // Extrapolate future sample using current sample and past sample.
-        // So other->eventTime <= current->eventTime <= sampleTime.
         other = touchState.getHistory(1);
-        nsecs_t delta = current->eventTime - other->eventTime;
-        if (delta < RESAMPLE_MIN_DELTA) {
-            ALOGD_IF(debugResampling(), "Not resampled, delta time is too small: %" PRId64 " ns.",
-                     delta);
-            return;
-        } else if (delta > RESAMPLE_MAX_DELTA) {
-            ALOGD_IF(debugResampling(), "Not resampled, delta time is too large: %" PRId64 " ns.",
-                     delta);
-            return;
-        }
-        nsecs_t maxPredict = current->eventTime + std::min(delta / 2, RESAMPLE_MAX_PREDICTION);
-        if (sampleTime > maxPredict) {
-            ALOGD_IF(debugResampling(),
-                     "Sample time is too far in the future, adjusting prediction "
-                     "from %" PRId64 " to %" PRId64 " ns.",
-                     sampleTime - current->eventTime, maxPredict - current->eventTime);
-            sampleTime = maxPredict;
-        }
-        alpha = float(current->eventTime - sampleTime) / delta;
+        isFuture = false;
     } else {
         ALOGD_IF(debugResampling(), "Not resampled, insufficient data.");
         return;
     }
 
-    if (current->eventTime == sampleTime) {
-        ALOGD_IF(debugResampling(), "Not resampled, 2 events with identical times.");
+    nsecs_t clampedSampleTime = sampleTime;
+    float alpha = 0.0f;
+    if (!input_rs_compute_resample_alpha(current->eventTime, other->eventTime, sampleTime, isFuture,
+                                         RESAMPLE_MIN_DELTA, RESAMPLE_MAX_DELTA,
+                                         RESAMPLE_MAX_PREDICTION, &clampedSampleTime, &alpha)) {
+        ALOGD_IF(debugResampling(), "Not resampled, time delta out of bounds or identical.");
         return;
     }
+    sampleTime = clampedSampleTime;
 
     for (size_t i = 0; i < pointerCount; i++) {
         uint32_t id = event->getPointerId(i);
@@ -726,46 +713,56 @@ void InputConsumer::resampleTouchState(nsecs_t sampleTime, MotionEvent* event,
         return;
     }
 
-    // Resample touch coordinates.
+    // Resample touch coordinates in a single NEON128 batch pass.
     History oldLastResample;
     oldLastResample.initializeFrom(touchState.lastResample);
     touchState.lastResample.eventTime = sampleTime;
     touchState.lastResample.idBits.clear();
+
+    float curXy[MAX_POINTERS * 2];
+    float otherXy[MAX_POINTERS * 2];
+    float outXy[MAX_POINTERS * 2];
+    size_t resampleIdx[MAX_POINTERS];
+    size_t resampleCount = 0;
+
     for (size_t i = 0; i < pointerCount; i++) {
         uint32_t id = event->getPointerId(i);
         touchState.lastResample.idToIndex[id] = i;
         touchState.lastResample.idBits.markBit(id);
         if (oldLastResample.hasPointerId(id) && touchState.recentCoordinatesAreIdentical(id)) {
-            // We maintain the previously resampled value for this pointer (stored in
-            // oldLastResample) when the coordinates for this pointer haven't changed since then.
-            // This way we don't introduce artificial jitter when pointers haven't actually moved.
-            // The isResampled flag isn't cleared as the values don't reflect what the device is
-            // actually reporting.
-
-            // We know here that the coordinates for the pointer haven't changed because we
-            // would've cleared the resampled bit in rewriteMessage if they had. We can't modify
-            // lastResample in place because the mapping from pointer ID to index may have changed.
             touchState.lastResample.pointers[i] = oldLastResample.getPointerById(id);
             continue;
         }
 
-        PointerCoords& resampledCoords = touchState.lastResample.pointers[i];
         const PointerCoords& currentCoords = current->getPointerById(id);
+        const PointerCoords& otherCoords = other->getPointerById(id);
+        PointerCoords& resampledCoords = touchState.lastResample.pointers[i];
         resampledCoords = currentCoords;
         resampledCoords.isResampled = true;
-        const PointerCoords& otherCoords = other->getPointerById(id);
-        resampledCoords.setAxisValue(AMOTION_EVENT_AXIS_X,
-                                     lerp(currentCoords.getX(), otherCoords.getX(), alpha));
-        resampledCoords.setAxisValue(AMOTION_EVENT_AXIS_Y,
-                                     lerp(currentCoords.getY(), otherCoords.getY(), alpha));
-        for (const auto& [axis, resetValue] : kRelativeAxesResetValues) {
-            resampledCoords.setAxisValue(axis, resetValue);
+
+        curXy[resampleCount * 2] = currentCoords.getX();
+        curXy[resampleCount * 2 + 1] = currentCoords.getY();
+        otherXy[resampleCount * 2] = otherCoords.getX();
+        otherXy[resampleCount * 2 + 1] = otherCoords.getY();
+        resampleIdx[resampleCount++] = i;
+    }
+
+    if (resampleCount > 0) {
+        input_rs_resample_xy_batch(curXy, otherXy, outXy, resampleCount, alpha);
+        for (size_t k = 0; k < resampleCount; k++) {
+            const size_t i = resampleIdx[k];
+            PointerCoords& resampledCoords = touchState.lastResample.pointers[i];
+            resampledCoords.setAxisValue(AMOTION_EVENT_AXIS_X, outXy[k * 2]);
+            resampledCoords.setAxisValue(AMOTION_EVENT_AXIS_Y, outXy[k * 2 + 1]);
+            for (const auto& [axis, resetValue] : kRelativeAxesResetValues) {
+                resampledCoords.setAxisValue(axis, resetValue);
+            }
+            ALOGD_IF(debugResampling(),
+                     "[%d] - out (%0.3f, %0.3f), cur (%0.3f, %0.3f), "
+                     "other (%0.3f, %0.3f), alpha %0.3f",
+                     event->getPointerId(i), outXy[k * 2], outXy[k * 2 + 1], curXy[k * 2],
+                     curXy[k * 2 + 1], otherXy[k * 2], otherXy[k * 2 + 1], alpha);
         }
-        ALOGD_IF(debugResampling(),
-                 "[%d] - out (%0.3f, %0.3f), cur (%0.3f, %0.3f), "
-                 "other (%0.3f, %0.3f), alpha %0.3f",
-                 id, resampledCoords.getX(), resampledCoords.getY(), currentCoords.getX(),
-                 currentCoords.getY(), otherCoords.getX(), otherCoords.getY(), alpha);
     }
 
     event->addSample(sampleTime, touchState.lastResample.pointers, event->getId());
@@ -782,20 +779,17 @@ status_t InputConsumer::sendFinishedSignal(uint32_t seq, bool handled) {
     }
 
     // Send finished signals for the batch sequence chain first.
-    size_t seqChainCount = mSeqChains.size();
-    if (seqChainCount) {
-        uint32_t currentSeq = seq;
-        uint32_t chainSeqs[seqChainCount];
-        size_t chainIndex = 0;
-        for (size_t i = seqChainCount; i > 0;) {
-            i--;
-            const SeqChain& seqChain = mSeqChains[i];
-            if (seqChain.seq == currentSeq) {
-                currentSeq = seqChain.chain;
-                chainSeqs[chainIndex++] = currentSeq;
-                mSeqChains.erase(mSeqChains.begin() + i);
-            }
+    const size_t seqChainCount = input_rs_seq_chains_len(mSeqChains);
+    if (seqChainCount > 0) {
+        uint32_t stackChainSeqs[64];
+        std::vector<uint32_t> heapChainSeqs;
+        uint32_t* chainSeqs = stackChainSeqs;
+        if (seqChainCount > std::size(stackChainSeqs)) {
+            heapChainSeqs.resize(seqChainCount);
+            chainSeqs = heapChainSeqs.data();
         }
+        size_t chainIndex =
+                input_rs_seq_chains_pop_chain(mSeqChains, seq, chainSeqs, seqChainCount);
         status_t status = OK;
         while (!status && chainIndex > 0) {
             chainIndex--;
@@ -804,10 +798,8 @@ status_t InputConsumer::sendFinishedSignal(uint32_t seq, bool handled) {
         if (status) {
             // An error occurred so at least one signal was not sent, reconstruct the chain.
             for (;;) {
-                SeqChain seqChain;
-                seqChain.seq = chainIndex != 0 ? chainSeqs[chainIndex - 1] : seq;
-                seqChain.chain = chainSeqs[chainIndex];
-                mSeqChains.push_back(seqChain);
+                const uint32_t nextSeq = chainIndex != 0 ? chainSeqs[chainIndex - 1] : seq;
+                input_rs_seq_chains_push(mSeqChains, nextSeq, chainSeqs[chainIndex]);
                 if (!chainIndex) break;
                 chainIndex--;
             }
@@ -837,16 +829,16 @@ status_t InputConsumer::sendTimeline(int32_t inputEventId,
 }
 
 nsecs_t InputConsumer::getConsumeTime(uint32_t seq) const {
-    auto it = mConsumeTimes.find(seq);
+    int64_t consumeTime = 0;
+    const bool found = input_rs_consume_times_get(mConsumeTimes, seq, &consumeTime);
     // Consume time will be missing if either 'finishInputEvent' is called twice, or if it was
     // called for the wrong (synthetic?) input event. Either way, it is a bug that should be fixed.
-    LOG_ALWAYS_FATAL_IF(it == mConsumeTimes.end(), "Could not find consume time for seq=%" PRIu32,
-                        seq);
-    return it->second;
+    LOG_ALWAYS_FATAL_IF(!found, "Could not find consume time for seq=%" PRIu32, seq);
+    return consumeTime;
 }
 
 void InputConsumer::popConsumeTime(uint32_t seq) {
-    mConsumeTimes.erase(seq);
+    input_rs_consume_times_remove(mConsumeTimes, seq);
 }
 
 status_t InputConsumer::sendUnchainedFinishedSignal(uint32_t seq, bool handled) {
@@ -925,12 +917,16 @@ bool InputConsumer::canAddSample(const Batch& batch, const InputMessage* msg) {
 }
 
 ssize_t InputConsumer::findSampleNoLaterThan(const Batch& batch, nsecs_t time) {
-    size_t numSamples = batch.samples.size();
-    size_t index = 0;
-    while (index < numSamples && batch.samples[index].body.motion.eventTime <= time) {
-        index += 1;
+    const size_t numSamples = batch.samples.size();
+    if (numSamples == 0) {
+        return -1;
     }
-    return ssize_t(index) - 1;
+    ftl::SmallVector<int64_t, 64> timestamps;
+    for (size_t i = 0; i < numSamples; i++) {
+        timestamps.push_back(batch.samples[i].body.motion.eventTime);
+    }
+    return static_cast<ssize_t>(
+            input_rs_find_sample_no_later_than(timestamps.data(), numSamples, time));
 }
 
 std::string InputConsumer::dump() const {
@@ -1015,20 +1011,28 @@ std::string InputConsumer::dump() const {
         out += "    <empty>\n";
     }
     out += "mSeqChains:\n";
-    for (const SeqChain& chain : mSeqChains) {
-        out += android::base::StringPrintf("    chain: seq = %" PRIu32 " chain=%" PRIu32, chain.seq,
-                                           chain.chain);
-    }
-    if (mSeqChains.empty()) {
+    const size_t chainLen = input_rs_seq_chains_len(mSeqChains);
+    if (chainLen == 0) {
         out += "    <empty>\n";
+    } else {
+        std::vector<InputSeqChainEntry> chainEntries(chainLen);
+        const size_t n = input_rs_seq_chains_export(mSeqChains, chainEntries.data(), chainLen);
+        for (size_t i = 0; i < n; i++) {
+            out += android::base::StringPrintf("    chain: seq = %" PRIu32 " chain=%" PRIu32,
+                                               chainEntries[i].seq, chainEntries[i].chain);
+        }
     }
     out += "mConsumeTimes:\n";
-    for (const auto& [seq, consumeTime] : mConsumeTimes) {
-        out += android::base::StringPrintf("    seq = %" PRIu32 " consumeTime = %" PRId64, seq,
-                                           consumeTime);
-    }
-    if (mConsumeTimes.empty()) {
+    const size_t ctLen = input_rs_consume_times_len(mConsumeTimes);
+    if (ctLen == 0) {
         out += "    <empty>\n";
+    } else {
+        std::vector<InputConsumeTimeEntry> ctEntries(ctLen);
+        const size_t n = input_rs_consume_times_export(mConsumeTimes, ctEntries.data(), ctLen);
+        for (size_t i = 0; i < n; i++) {
+            out += android::base::StringPrintf("    seq = %" PRIu32 " consumeTime = %" PRId64,
+                                               ctEntries[i].seq, ctEntries[i].consume_time_ns);
+        }
     }
     return out;
 }

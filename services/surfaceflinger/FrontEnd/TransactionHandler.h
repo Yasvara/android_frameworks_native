@@ -87,15 +87,19 @@ private:
     // For unit tests
     friend class ::android::TestableSurfaceFlinger;
     using TransactionBarrierToken = String16;
+    using PendingQueueMap =
+            std::unordered_map<sp<IBinder>, std::queue<QueuedTransactionState>, IListenerHash>;
 
-    int flushPendingTransactionQueues(std::vector<QueuedTransactionState>&, TransactionFlushState&);
+    int flushPendingTransactionQueues(std::vector<QueuedTransactionState>&, TransactionFlushState&,
+                                      bool& signalledNewBarrier);
     void applyUnsignaledBufferTransaction(std::vector<QueuedTransactionState>&,
                                           TransactionFlushState&);
     void popTransactionFromPending(std::vector<QueuedTransactionState>&, TransactionFlushState&,
-                                   std::queue<QueuedTransactionState>&);
+                                   std::queue<QueuedTransactionState>&,
+                                   bool* signalledNewBarrier = nullptr);
     TransactionReadiness applyFilters(TransactionFlushState&);
-    std::unordered_map<sp<IBinder>, std::queue<QueuedTransactionState>, IListenerHash>
-            mPendingTransactionQueues;
+    PendingQueueMap mPendingTransactionQueues;
+    std::vector<PendingQueueMap::node_type> mFreeQueueNodes;
     LocklessQueue<QueuedTransactionState> mLocklessTransactionQueue;
     std::atomic<size_t> mPendingTransactionCount = 0;
     ftl::SmallVector<TransactionFilter, 3> mTransactionReadyFilters;

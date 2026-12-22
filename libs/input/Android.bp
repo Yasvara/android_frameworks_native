@@ -273,6 +273,7 @@ cc_library {
         "flatbuffer_headers",
         "jni_headers",
         "libeigen",
+        "libinput_hotpath_rs_headers",
         "tensorflow_headers",
     ],
     export_header_lib_headers: [
@@ -313,6 +314,7 @@ cc_library {
 
     static_libs: [
         "libPlatformProperties",
+        "libinput_hotpath_rs",
         "libkernelconfigs",
         "libtflite_static",
         "libui-types",

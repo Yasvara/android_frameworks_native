@@ -15,3 +15,12 @@ pub mod safe_fd;
 pub mod simd_path;
 pub mod snapshot_copy;
 pub mod xattr_selinux;
+
+#[cfg(feature = "daemon")]
+pub mod daemon;
+#[cfg(feature = "daemon")]
+pub mod paths;
+#[cfg(feature = "daemon")]
+pub mod selinux_ffi;
+#[cfg(feature = "daemon")]
+pub mod service;

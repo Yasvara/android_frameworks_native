@@ -19,6 +19,25 @@ rust_ffi_static {
     vendor_available: false,
 }
 
+rust_library_rlib {
+    name: "libinstalld_service_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "installd_service_rs",
+    edition: "2021",
+    srcs: ["src/lib.rs"],
+    features: ["daemon"],
+    rustlibs: [
+        "installd_aidl_interface-rust",
+        "libbinder_rs",
+        "liblibc",
+    ],
+    shared_libs: [
+        "liblog",
+        "libselinux",
+    ],
+    vendor_available: false,
+}
+
 rust_test_host {
     name: "libinstalld_rs_test",
     crate_name: "installd_rs",

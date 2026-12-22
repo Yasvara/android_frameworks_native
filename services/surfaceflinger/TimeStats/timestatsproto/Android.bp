@@ -22,6 +22,18 @@ cc_library {
         "libprotobuf-cpp-lite",
     ],
 
+    static_libs: [
+        "libsurfaceflinger_rs",
+    ],
+
+    header_libs: [
+        "libsurfaceflinger_rs_headers",
+    ],
+
+    export_header_lib_headers: [
+        "libsurfaceflinger_rs_headers",
+    ],
+
     proto: {
         export_proto_headers: true,
     },

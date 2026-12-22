@@ -128,6 +128,20 @@ namespace {
 using namespace std::chrono_literals;
 static constexpr std::chrono::nanoseconds kBlurCacheTimeout = 100ms;
 static constexpr std::size_t kMaxBlurCacheSize = 50;
+static constexpr std::size_t kMaxBlurCacheBytes = 24 * 1024 * 1024;
+
+static inline std::size_t estimateBlurImageBytes(const sk_sp<SkImage>& img) {
+    if (!img) {
+        return 0;
+    }
+    const SkImageInfo& info = img->imageInfo();
+    const std::size_t minRowBytes = info.minRowBytes();
+    if (minRowBytes > 0 && info.height() > 0) {
+        return minRowBytes * static_cast<std::size_t>(info.height());
+    }
+    return static_cast<std::size_t>(std::max(0, img->width())) *
+            static_cast<std::size_t>(std::max(0, img->height())) * 4u;
+}
 
 static inline SkRect getSkRect(const android::FloatRect& rect) {
     return SkRect::MakeLTRB(rect.left, rect.top, rect.right, rect.bottom);
@@ -517,6 +531,7 @@ void SkiaRenderEngine::finishRenderingAndAbandonContexts() {
     mTextureCache.clear();
     mActiveBlurSwapChains.clear();
     mPersistentBlurCache.clear();
+    mPersistentBlurCacheBytes = 0;
 
     // Leftover textures may hold refs to backend-specific Skia contexts, which must be released
     // before ~SkiaGpuContext is called.
@@ -536,8 +551,12 @@ void SkiaRenderEngine::useProtectedContext(bool useProtectedContext) {
 
     // If the active context's cache management policy is to get rid of purgeable resources upon
     // switching contexts, then handle doing so here.
-    if (getActiveContext() &&
-        activeContextCachePolicy() == CacheManagementPolicy::kUponContextSwitch) {
+    if (mInProtectedContext && !useProtectedContext && mProtectedContext &&
+        !isProtectedContextInTeardown() &&
+        mProtectedCachePolicy == CacheManagementPolicy::kUponContextSwitch) {
+        mProtectedContext->purgeUnlockedResources();
+    } else if (getActiveContext() &&
+               activeContextCachePolicy() == CacheManagementPolicy::kUponContextSwitch) {
         getActiveContext()->purgeUnlockedScratchResources();
     }
 
@@ -829,7 +848,13 @@ void SkiaRenderEngine::cleanupPostRender() {
         nsecs_t currentTime = systemTime(CLOCK_MONOTONIC);
         // Remove stale entries that have exceeded the timeout threshold.
         std::erase_if(mPersistentBlurCache, [&](const auto& entry) {
-            return currentTime - entry.second.lastUpdateTimestamp > kBlurCacheTimeout.count();
+            if (currentTime - entry.second.lastUpdateTimestamp > kBlurCacheTimeout.count()) {
+                mPersistentBlurCacheBytes = (mPersistentBlurCacheBytes >= entry.second.sizeBytes)
+                        ? (mPersistentBlurCacheBytes - entry.second.sizeBytes)
+                        : 0;
+                return true;
+            }
+            return false;
         });
     }
 
@@ -841,7 +866,7 @@ void SkiaRenderEngine::cleanupPostRender() {
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(90));
         mContext->purgeResourcesNotUsedIn(kUnusedDuration);
     }
-    if (mProtectedContext &&
+    if (mProtectedContext && !isProtectedContextInTeardown() &&
         mProtectedCachePolicy == CacheManagementPolicy::kClearStaleResourcesPostRender) {
         static constexpr std::chrono::milliseconds kProtectedUnusedDuration =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(30));
@@ -878,6 +903,7 @@ void SkiaRenderEngine::purgeUnlockedResources() {
         yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
     }
     mPersistentBlurCache.clear();
+    mPersistentBlurCacheBytes = 0;
 
     const bool originalProtectedState = mInProtectedContext;
     if (mContext) {
@@ -1462,15 +1488,18 @@ void SkiaRenderEngine::drawLayersInternal(
                     YasBackdropLayerDigest& d = digests[i];
                     const bool hasBuf = l.source.buffer.buffer != nullptr;
                     d.buffer_id = hasBuf ? l.source.buffer.buffer->getId() : 0;
+                    bool forceUncacheableBuf = false;
                     if (hasBuf) {
-                        const uint64_t fenceTag =
-                                l.source.buffer.fence != nullptr
-                                        ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
-                                                  l.source.buffer.fence.get()))
-                                        : 0ULL;
-                        d.content_tag = l.source.buffer.frameNumber != 0
-                                                ? l.source.buffer.frameNumber
-                                                : fenceTag;
+                        if (l.source.buffer.frameNumber != 0) {
+                            d.content_tag = l.source.buffer.frameNumber;
+                        } else {
+                            d.content_tag = 0ULL;
+                            forceUncacheableBuf = true;
+                        }
+                        if (l.source.buffer.fence != nullptr &&
+                            l.source.buffer.fence->getStatus() == Fence::Status::Unsignaled) {
+                            forceUncacheableBuf = true;
+                        }
                     } else {
                         uint64_t tag = 14695981039346656037ULL;
                         tag = (tag ^ canonicalFloatBits(static_cast<float>(l.source.solidColor.r))) *
@@ -1489,6 +1518,9 @@ void SkiaRenderEngine::drawLayersInternal(
                     d.dataspace = static_cast<uint32_t>(l.sourceDataspace);
                     const bool hasColorTransform = (l.colorTransform != mat4());
                     uint32_t flags = hasColorTransform ? 1u : 0u;
+                    if (forceUncacheableBuf) {
+                        flags |= 2u;
+                    }
                     if (l.skipContentDraw) {
                         flags |= 4u;
                     }
@@ -1611,9 +1643,7 @@ void SkiaRenderEngine::drawLayersInternal(
                                 l.geometry.roundedCornersRadii.bottomLeft.x,
                                 l.geometry.roundedCornersRadii.bottomLeft.y,
                         };
-                        for (float rv : rcVals) {
-                            tHash = (tHash ^ canonicalFloatBits(rv)) * 16777619u;
-                        }
+                        tHash = yasvara_fnv1a_mix_f32_batch(tHash, rcVals, 12);
                     }
                     d.transform_hash = tHash;
                 }
@@ -1976,7 +2006,9 @@ void SkiaRenderEngine::drawLayersInternal(
                         FlagManager::getInstance().lower_blur_fps()) {
                         SFTRACE_FORMAT("BlurCache Hit, uniqueLayerId: %u, BlurRadius: %u",
                                        layer.uniqueLayerId, radius);
-                        return mPersistentBlurCache[key].image;
+                        auto& cached = mPersistentBlurCache[key];
+                        cached.lastAccessTimestamp = currentTime;
+                        return cached.image;
                     }
 
                     SFTRACE_FORMAT("BlurCache Miss, uniqueLayerId: %u, BlurRadius: %u",
@@ -2045,17 +2077,46 @@ void SkiaRenderEngine::drawLayersInternal(
                                                                 blurRect, swapChainPtr);
 
                     if (layer.blurThrottlingTargetFps > 0 &&
-                        FlagManager::getInstance().lower_blur_fps() &&
-                        (mPersistentBlurCache.find(key) != mPersistentBlurCache.end() ||
-                         mPersistentBlurCache.size() < kMaxBlurCacheSize)) {
-                        // Must create a new render target and copy the blurred image into it
-                        // before caching.
-                        if (sk_sp<SkSurface> cacheSurface =
-                                    context->createRenderTarget(blurredImage->imageInfo(),
-                                                                "PersistentBlurCacheSnapshot")) {
-                            cacheSurface->getCanvas()->drawImage(blurredImage, 0, 0);
-                            sk_sp<SkImage> cachedImage = cacheSurface->makeImageSnapshot();
-                            mPersistentBlurCache[key] = {currentTime, cachedImage, blurRect};
+                        FlagManager::getInstance().lower_blur_fps()) {
+                        const std::size_t newBytes = estimateBlurImageBytes(blurredImage);
+                        if (newBytes <= kMaxBlurCacheBytes) {
+                            auto existing = mPersistentBlurCache.find(key);
+                            if (existing != mPersistentBlurCache.end()) {
+                                mPersistentBlurCacheBytes =
+                                        (mPersistentBlurCacheBytes >= existing->second.sizeBytes)
+                                        ? (mPersistentBlurCacheBytes - existing->second.sizeBytes)
+                                        : 0;
+                                mPersistentBlurCache.erase(existing);
+                            }
+                            while (!mPersistentBlurCache.empty() &&
+                                   (mPersistentBlurCache.size() >= kMaxBlurCacheSize ||
+                                    mPersistentBlurCacheBytes + newBytes > kMaxBlurCacheBytes)) {
+                                auto lruIt = mPersistentBlurCache.begin();
+                                for (auto it = std::next(lruIt); it != mPersistentBlurCache.end();
+                                     ++it) {
+                                    if (it->second.lastAccessTimestamp <
+                                        lruIt->second.lastAccessTimestamp) {
+                                        lruIt = it;
+                                    }
+                                }
+                                mPersistentBlurCacheBytes =
+                                        (mPersistentBlurCacheBytes >= lruIt->second.sizeBytes)
+                                        ? (mPersistentBlurCacheBytes - lruIt->second.sizeBytes)
+                                        : 0;
+                                mPersistentBlurCache.erase(lruIt);
+                            }
+                            // Must create a new render target and copy the blurred image into it
+                            // before caching.
+                            if (sk_sp<SkSurface> cacheSurface = context->createRenderTarget(
+                                        blurredImage->imageInfo(),
+                                        "PersistentBlurCacheSnapshot")) {
+                                cacheSurface->getCanvas()->drawImage(blurredImage, 0, 0);
+                                sk_sp<SkImage> cachedImage = cacheSurface->makeImageSnapshot();
+                                const std::size_t cachedBytes = estimateBlurImageBytes(cachedImage);
+                                mPersistentBlurCache[key] = {currentTime, currentTime, cachedImage,
+                                                             blurRect, cachedBytes};
+                                mPersistentBlurCacheBytes += cachedBytes;
+                            }
                         }
                     }
                     return blurredImage;

@@ -298,6 +298,10 @@ status_t EventThreadConnection::postEvent(const DisplayEventReceiver::Event& eve
             break;
     }
 
+    if (mPendingEvents.empty()) {
+        return toStatus(DisplayEventReceiver::sendEvents(&mChannel, &event, 1));
+    }
+
     mPendingEvents.emplace_back(event);
     const auto size = DisplayEventReceiver::sendEvents(&mChannel, mPendingEvents.data(),
                                                        mPendingEvents.size());
@@ -473,14 +477,16 @@ void EventThread::omitVsyncDispatching(bool omitted) {
 }
 
 void EventThread::onVsync(nsecs_t vsyncTime, nsecs_t wakeupTime, nsecs_t readyTime) {
-    std::lock_guard<std::mutex> lock(mMutex);
-    mLastVsyncCallbackTime = TimePoint::fromNs(vsyncTime);
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mLastVsyncCallbackTime = TimePoint::fromNs(vsyncTime);
 
-    LOG_FATAL_IF(!mVSyncState);
-    mVsyncTracer = (mVsyncTracer + 1) % 2;
-    mPendingEvents.push_back(makeVSync(mVsyncSchedule->getDisplayId(), wakeupTime,
-                                       ++mVSyncState->count, vsyncTime, readyTime));
-    mCondition.notify_all();
+        LOG_FATAL_IF(!mVSyncState);
+        mVsyncTracer = (mVsyncTracer + 1) % 2;
+        mPendingEvents.push_back(makeVSync(mVsyncSchedule->getDisplayId(), wakeupTime,
+                                           ++mVSyncState->count, vsyncTime, readyTime));
+    }
+    mCondition.notify_one();
 }
 
 void EventThread::onHotplugReceived(PhysicalDisplayId displayId, bool connected) {
@@ -566,12 +572,12 @@ void EventThread::threadMain(std::unique_lock<std::mutex>& lock) {
         // Find connections that should consume this event.
         auto it = mDisplayEventConnections.begin();
         while (it != mDisplayEventConnections.end()) {
-            if (const auto connection = it->promote()) {
-                if (event && shouldConsumeEvent(*event, connection)) {
-                    consumers.push_back(connection);
-                }
-
+            if (auto connection = it->promote()) {
+                const bool consume = event && shouldConsumeEvent(*event, connection);
                 vsyncRequested |= connection->vsyncRequest != VSyncRequest::None;
+                if (consume) {
+                    consumers.push_back(std::move(connection));
+                }
 
                 ++it;
             } else {
@@ -777,16 +783,24 @@ void EventThread::generateFrameTimeline(VsyncEventData& outVsyncEventData, nsecs
 
 void EventThread::dispatchEvent(const DisplayEventReceiver::Event& event,
                                 const DisplayEventConsumers& consumers) {
+    const bool isVsync = event.header.type == DisplayEventType::DISPLAY_EVENT_VSYNC;
+    DisplayEventReceiver::Event vsyncCopy;
+    if (isVsync) {
+        vsyncCopy = event;
+    }
+
     for (const auto& consumer : consumers) {
-        DisplayEventReceiver::Event copy = event;
-        if (event.header.type == DisplayEventType::DISPLAY_EVENT_VSYNC) {
+        const DisplayEventReceiver::Event* eventToSend = &event;
+        if (isVsync) {
             const Period frameInterval = mCallback.getVsyncPeriod(consumer->mOwnerUid);
-            copy.vsync.vsyncData.frameInterval = frameInterval.ns();
-            generateFrameTimeline(copy.vsync.vsyncData, frameInterval.ns(), copy.header.timestamp,
+            vsyncCopy.vsync.vsyncData.frameInterval = frameInterval.ns();
+            generateFrameTimeline(vsyncCopy.vsync.vsyncData, frameInterval.ns(),
+                                  vsyncCopy.header.timestamp,
                                   event.vsync.vsyncData.preferredExpectedPresentationTime(),
                                   event.vsync.vsyncData.preferredDeadlineTimestamp());
+            eventToSend = &vsyncCopy;
         }
-        switch (consumer->postEvent(copy)) {
+        switch (consumer->postEvent(*eventToSend)) {
             case NO_ERROR:
                 break;
 

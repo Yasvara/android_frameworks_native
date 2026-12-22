@@ -16,9 +16,11 @@
 #pragma once
 
 #include <gui/LayerMetadata.h>
+#include <surfaceflinger_rs.h>
 #include <timestatsproto/TimeStatsProtoHeader.h>
 #include <utils/Timers.h>
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -34,14 +36,24 @@ class TimeStatsHelper {
 public:
     class Histogram {
     public:
-        // Key is the delta time between timestamps
-        // Value is the number of appearances of that delta
-        std::unordered_map<int32_t, int32_t> hist;
+        Histogram();
+        ~Histogram();
+        Histogram(const Histogram& other);
+        Histogram& operator=(const Histogram& other);
+        Histogram(Histogram&& other) noexcept;
+        Histogram& operator=(Histogram&& other) noexcept;
 
         void insert(int32_t delta);
         int64_t totalTime() const;
+        int64_t totalCount() const;
         float averageTime() const;
+        void clear();
+        int32_t getCount(int32_t bucketMs) const;
+        size_t exportSorted(SfHistBucket* out, size_t maxLen, bool sortByCountDesc) const;
         std::string toString() const;
+
+    private:
+        SfHistogram* mHist = nullptr;
     };
 
     struct JankPayload {

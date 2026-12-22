@@ -37,22 +37,26 @@ namespace impl {
 
 namespace {
 
-FrameTimingHistogram histogramToProto(const std::unordered_map<int32_t, int32_t>& histogram,
+FrameTimingHistogram histogramToProto(const TimeStatsHelper::Histogram& histogram,
                                       size_t maxPulledHistogramBuckets) {
-    auto buckets = std::vector<std::pair<int32_t, int32_t>>(histogram.begin(), histogram.end());
-    std::sort(buckets.begin(), buckets.end(),
-              [](std::pair<int32_t, int32_t>& left, std::pair<int32_t, int32_t>& right) {
-                  return left.second > right.second;
-              });
-
     FrameTimingHistogram histogramProto;
-    int histogramSize = 0;
-    for (const auto& bucket : buckets) {
-        if (++histogramSize > maxPulledHistogramBuckets) {
-            break;
-        }
-        histogramProto.add_time_millis_buckets((int32_t)bucket.first);
-        histogramProto.add_frame_counts((int64_t)bucket.second);
+    if (maxPulledHistogramBuckets == 0) {
+        return histogramProto;
+    }
+
+    constexpr size_t kStackCap = 16;
+    SfHistBucket stackBuf[kStackCap];
+    std::vector<SfHistBucket> heapBuf;
+    SfHistBucket* dst = stackBuf;
+    if (maxPulledHistogramBuckets > kStackCap) {
+        heapBuf.resize(maxPulledHistogramBuckets);
+        dst = heapBuf.data();
+    }
+
+    const size_t n = histogram.exportSorted(dst, maxPulledHistogramBuckets, true);
+    for (size_t i = 0; i < n; ++i) {
+        histogramProto.add_time_millis_buckets(dst[i].ms);
+        histogramProto.add_frame_counts(static_cast<int64_t>(dst[i].count));
     }
     return histogramProto;
 }
@@ -107,10 +111,9 @@ bool TimeStats::populateGlobalAtom(std::vector<uint8_t>* pulledData) {
         // Deprecated
         atom->set_event_connection_count(0);
         *atom->mutable_frame_duration() =
-                histogramToProto(mTimeStats.frameDurationLegacy.hist, mMaxPulledHistogramBuckets);
+                histogramToProto(mTimeStats.frameDurationLegacy, mMaxPulledHistogramBuckets);
         *atom->mutable_render_engine_timing() =
-                histogramToProto(mTimeStats.renderEngineTimingLegacy.hist,
-                                 mMaxPulledHistogramBuckets);
+                histogramToProto(mTimeStats.renderEngineTimingLegacy, mMaxPulledHistogramBuckets);
         atom->set_total_timeline_frames(globalSlice.second.jankPayload.totalFrames);
         atom->set_total_janky_frames(globalSlice.second.jankPayload.totalJankyFrames);
         atom->set_total_janky_frames_with_long_cpu(globalSlice.second.jankPayload.totalSFLongCpu);
@@ -127,10 +130,10 @@ bool TimeStats::populateGlobalAtom(std::vector<uint8_t>* pulledData) {
                 globalSlice.second.jankPayload.totalAppBufferStuffing);
         atom->set_display_refresh_rate_bucket(globalSlice.first.displayRefreshRateBucket);
         *atom->mutable_sf_deadline_misses() =
-                histogramToProto(globalSlice.second.displayDeadlineDeltas.hist,
+                histogramToProto(globalSlice.second.displayDeadlineDeltas,
                                  mMaxPulledHistogramBuckets);
         *atom->mutable_sf_prediction_errors() =
-                histogramToProto(globalSlice.second.displayPresentDeltas.hist,
+                histogramToProto(globalSlice.second.displayPresentDeltas,
                                  mMaxPulledHistogramBuckets);
         atom->set_render_rate_bucket(globalSlice.first.renderRateBucket);
     }
@@ -178,38 +181,37 @@ bool TimeStats::populateLayerAtom(std::vector<uint8_t>* pulledData) {
         const auto& present2PresentHist = layer->deltas.find("present2present");
         if (present2PresentHist != layer->deltas.cend()) {
             *atom->mutable_present_to_present() =
-                    histogramToProto(present2PresentHist->second.hist, mMaxPulledHistogramBuckets);
+                    histogramToProto(present2PresentHist->second, mMaxPulledHistogramBuckets);
         }
         const auto& present2PresentDeltaHist = layer->deltas.find("present2presentDelta");
         if (present2PresentDeltaHist != layer->deltas.cend()) {
             *atom->mutable_present_to_present_delta() =
-                    histogramToProto(present2PresentDeltaHist->second.hist,
-                                     mMaxPulledHistogramBuckets);
+                    histogramToProto(present2PresentDeltaHist->second, mMaxPulledHistogramBuckets);
         }
         const auto& post2presentHist = layer->deltas.find("post2present");
         if (post2presentHist != layer->deltas.cend()) {
             *atom->mutable_post_to_present() =
-                    histogramToProto(post2presentHist->second.hist, mMaxPulledHistogramBuckets);
+                    histogramToProto(post2presentHist->second, mMaxPulledHistogramBuckets);
         }
         const auto& acquire2presentHist = layer->deltas.find("acquire2present");
         if (acquire2presentHist != layer->deltas.cend()) {
             *atom->mutable_acquire_to_present() =
-                    histogramToProto(acquire2presentHist->second.hist, mMaxPulledHistogramBuckets);
+                    histogramToProto(acquire2presentHist->second, mMaxPulledHistogramBuckets);
         }
         const auto& latch2presentHist = layer->deltas.find("latch2present");
         if (latch2presentHist != layer->deltas.cend()) {
             *atom->mutable_latch_to_present() =
-                    histogramToProto(latch2presentHist->second.hist, mMaxPulledHistogramBuckets);
+                    histogramToProto(latch2presentHist->second, mMaxPulledHistogramBuckets);
         }
         const auto& desired2presentHist = layer->deltas.find("desired2present");
         if (desired2presentHist != layer->deltas.cend()) {
             *atom->mutable_desired_to_present() =
-                    histogramToProto(desired2presentHist->second.hist, mMaxPulledHistogramBuckets);
+                    histogramToProto(desired2presentHist->second, mMaxPulledHistogramBuckets);
         }
         const auto& post2acquireHist = layer->deltas.find("post2acquire");
         if (post2acquireHist != layer->deltas.cend()) {
             *atom->mutable_post_to_acquire() =
-                    histogramToProto(post2acquireHist->second.hist, mMaxPulledHistogramBuckets);
+                    histogramToProto(post2acquireHist->second, mMaxPulledHistogramBuckets);
         }
 
         atom->set_late_acquire_frames(layer->lateAcquireFrames);
@@ -227,9 +229,10 @@ bool TimeStats::populateLayerAtom(std::vector<uint8_t>* pulledData) {
         atom->set_display_refresh_rate_bucket(layer->displayRefreshRateBucket);
         atom->set_render_rate_bucket(layer->renderRateBucket);
         *atom->mutable_set_frame_rate_vote() = frameRateVoteToProto(layer->setFrameRateVote);
-        *atom->mutable_app_deadline_misses() =
-                histogramToProto(layer->deltas["appDeadlineDeltas"].hist,
-                                 mMaxPulledHistogramBuckets);
+        if (const auto it = layer->deltas.find("appDeadlineDeltas"); it != layer->deltas.cend()) {
+            *atom->mutable_app_deadline_misses() =
+                    histogramToProto(it->second, mMaxPulledHistogramBuckets);
+        }
         atom->set_game_mode(gameModeToProto(layer->gameMode));
     }
 
@@ -1062,9 +1065,9 @@ void TimeStats::clearGlobalLocked() {
     mTimeStats.compositionStrategyPredictionSucceededLegacy = 0;
     mTimeStats.refreshRateSwitchesLegacy = 0;
     mTimeStats.displayOnTimeLegacy = 0;
-    mTimeStats.presentToPresentLegacy.hist.clear();
-    mTimeStats.frameDurationLegacy.hist.clear();
-    mTimeStats.renderEngineTimingLegacy.hist.clear();
+    mTimeStats.presentToPresentLegacy.clear();
+    mTimeStats.frameDurationLegacy.clear();
+    mTimeStats.renderEngineTimingLegacy.clear();
     mTimeStats.refreshRateStatsLegacy.clear();
     mPowerTime.prevTime = systemTime();
     for (auto& globalRecord : mTimeStats.stats) {

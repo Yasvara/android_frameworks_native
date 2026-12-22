@@ -15,6 +15,9 @@
  */
 
 #include <ui/ColorSpace.h>
+#ifdef YASVARA_UI_RUST_CORE
+#include <yasvara_ui_core.h>
+#endif
 
 using namespace std::placeholders;
 
@@ -385,9 +388,16 @@ static const mat3 BRADFORD = mat3{
 };
 
 static mat3 adaptation(const mat3& matrix, const float3& srcWhitePoint, const float3& dstWhitePoint) {
+#ifdef YASVARA_UI_RUST_CORE
+    mat3 out;
+    yasvara_ui_colorspace_chromatic_adaptation(
+            &matrix[0][0], &srcWhitePoint.x, &dstWhitePoint.x, &out[0][0]);
+    return out;
+#else
     float3 srcLMS = matrix * srcWhitePoint;
     float3 dstLMS = matrix * dstWhitePoint;
     return inverse(matrix) * mat3{dstLMS / srcLMS} * matrix;
+#endif
 }
 
 ColorSpaceConnector::ColorSpaceConnector(

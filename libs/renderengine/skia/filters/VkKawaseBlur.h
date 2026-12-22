@@ -58,9 +58,9 @@ public:
     void teardown();
 
 private:
-    static constexpr uint32_t kInputSetRingSize = 16;
-    static constexpr uint32_t kMaxCachedSlots = 12;
-    static constexpr uint32_t kSlotDescSetRingSize = 32;
+    static constexpr uint32_t kInputSetRingSize = 128;
+    static constexpr uint32_t kMaxCachedSlots = 32;
+    static constexpr uint32_t kSlotDescSetRingSize = 128;
     static constexpr uint32_t kNumShaders = 4;
 
     struct RetiredSlot {

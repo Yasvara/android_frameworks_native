@@ -56,29 +56,29 @@ cc_library_static {
 // Executable
 //
 
-cc_binary {
+rust_binary {
     name: "dumpsys",
-
-    defaults: ["dumpsys_defaults"],
-
-    srcs: [
-        "main.cpp",
-    ],
-
+    defaults: ["yasvara_hw_rust_defaults"],
+    prefer_rlib: true,
+    crate_name: "dumpsys",
+    edition: "2021",
+    srcs: ["rust/src/main.rs"],
     shared_libs: [
-        "packagemanager_aidl-cpp",
+        "libbinder_ndk",
     ],
 }
 
-cc_binary {
+rust_binary {
     name: "dumpsys_vendor",
     stem: "dumpsys",
-
     vendor: true,
-
-    defaults: ["dumpsys_defaults"],
-
-    srcs: [
-        "main.cpp",
+    defaults: ["yasvara_hw_rust_defaults"],
+    prefer_rlib: true,
+    crate_name: "dumpsys",
+    edition: "2021",
+    srcs: ["rust/src/main.rs"],
+    features: ["vendor"],
+    shared_libs: [
+        "libbinder_ndk",
     ],
 }

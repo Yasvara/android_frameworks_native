@@ -92,11 +92,8 @@ void FrameTracer::traceFence(int32_t layerId, uint64_t bufferID, uint64_t frameN
             if (signalTime != Fence::SIGNAL_TIME_PENDING) {
                 traceSpanLocked(ctx, layerId, bufferID, frameNumber, type, startTime, signalTime);
             } else {
-                mTraceTracker[layerId].pendingFences[bufferID].push_back(
-                        {.frameNumber = frameNumber,
-                         .type = type,
-                         .fence = fence,
-                         .startTime = startTime});
+                mTraceTracker[layerId].pendingFences[bufferID].push(frameNumber, type, fence,
+                                                                    startTime);
             }
         }
     });
@@ -104,28 +101,39 @@ void FrameTracer::traceFence(int32_t layerId, uint64_t bufferID, uint64_t frameN
 
 void FrameTracer::tracePendingFencesLocked(FrameTracerDataSource::TraceContext& ctx,
                                            int32_t layerId, uint64_t bufferID) {
-    if (mTraceTracker[layerId].pendingFences.count(bufferID)) {
-        auto& pendingFences = mTraceTracker[layerId].pendingFences[bufferID];
-        for (size_t i = 0; i < pendingFences.size(); ++i) {
-            auto& pendingFence = pendingFences[i];
-
-            nsecs_t signalTime = Fence::SIGNAL_TIME_INVALID;
-            if (pendingFence.fence && pendingFence.fence->isValid()) {
-                signalTime = pendingFence.fence->getSignalTime();
-                if (signalTime == Fence::SIGNAL_TIME_PENDING) {
-                    continue;
-                }
-            }
-
-            if (signalTime != Fence::SIGNAL_TIME_INVALID &&
-                systemTime() - signalTime < kFenceSignallingDeadline) {
-                traceSpanLocked(ctx, layerId, bufferID, pendingFence.frameNumber, pendingFence.type,
-                                pendingFence.startTime, signalTime);
-            }
-
-            pendingFences.erase(pendingFences.begin() + i);
-            --i;
+    auto& fenceMap = mTraceTracker[layerId].pendingFences;
+    auto it = fenceMap.find(bufferID);
+    if (it == fenceMap.end()) {
+        return;
+    }
+    auto& queue = it->second;
+    size_t i = 0;
+    while (i < sf_rs_pending_fence_ring_len(queue.ring)) {
+        SfPendingFenceEntry entry{};
+        if (!sf_rs_pending_fence_ring_get(queue.ring, i, &entry)) {
+            break;
         }
+
+        nsecs_t signalTime = Fence::SIGNAL_TIME_INVALID;
+        const auto& fence = (entry.fence_slot_idx < queue.fenceSlots.size())
+                ? queue.fenceSlots[entry.fence_slot_idx]
+                : nullptr;
+        if (fence && fence->isValid()) {
+            signalTime = fence->getSignalTime();
+            if (signalTime == Fence::SIGNAL_TIME_PENDING) {
+                ++i;
+                continue;
+            }
+        }
+
+        if (signalTime != Fence::SIGNAL_TIME_INVALID &&
+            systemTime() - signalTime < kFenceSignallingDeadline) {
+            traceSpanLocked(ctx, layerId, bufferID, entry.frame_number,
+                            static_cast<FrameEvent::BufferEventType>(entry.fence_type),
+                            entry.start_time_ns, signalTime);
+        }
+
+        queue.swapRemove(i);
     }
 }
 

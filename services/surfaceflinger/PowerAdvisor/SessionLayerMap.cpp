@@ -16,118 +16,53 @@
 
 #include "SessionLayerMap.h"
 
-#include <algorithm>
-
 namespace android::adpf {
 
-void SessionLayerMap::unbindSessionFromLayer(const int32_t layerId, const int32_t sessionId) {
-    const auto layerIt = mLayerToSessions.find(layerId);
-    if (layerIt == mLayerToSessions.end()) {
-        return;
-    }
-    if (std::erase(layerIt->second, sessionId) > 0) {
-        if (std::find(mUpdatedLayers.begin(), mUpdatedLayers.end(), layerId) ==
-            mUpdatedLayers.end()) {
-            mUpdatedLayers.push_back(layerId);
-        }
-    }
-    if (layerIt->second.empty()) {
-        mLayerToSessions.erase(layerIt);
-    }
-}
-
-void SessionLayerMap::unbindLayerFromSession(const int32_t layerId, const int32_t sessionId) {
-    const auto sessionIt = mSessionToLayers.find(sessionId);
-    if (sessionIt == mSessionToLayers.end()) {
-        return;
-    }
-    std::erase(sessionIt->second, layerId);
-    if (sessionIt->second.empty()) {
-        mSessionToLayers.erase(sessionIt);
-    }
-}
-
 void SessionLayerMap::notifySessionsDied(const std::vector<int32_t>& sessions) {
-    for (const int32_t sessionId : sessions) {
-        if (const auto it = mSessionToLayers.find(sessionId); it != mSessionToLayers.end()) {
-            for (const int32_t layerId : it->second) {
-                unbindSessionFromLayer(layerId, sessionId);
-            }
-            mSessionToLayers.erase(it);
-        }
+    if (!sessions.empty()) {
+        sf_rs_session_layer_map_notify_sessions_died(mMap, sessions.data(), sessions.size());
     }
 }
 
 void SessionLayerMap::notifyLayersDied(const std::vector<int32_t>& layers) {
-    for (const int32_t layerId : layers) {
-        if (const auto it = mLayerToSessions.find(layerId); it != mLayerToSessions.end()) {
-            for (const int32_t sessionId : it->second) {
-                unbindLayerFromSession(layerId, sessionId);
-            }
-            mLayerToSessions.erase(it);
-            std::erase(mUpdatedLayers, layerId);
-        }
+    if (!layers.empty()) {
+        sf_rs_session_layer_map_notify_layers_died(mMap, layers.data(), layers.size());
     }
 }
 
 bool SessionLayerMap::bindSessionIDToLayers(const int32_t sessionId,
                                             std::vector<int32_t> layerIds) {
-    if (layerIds.empty()) {
-        notifySessionsDied({sessionId});
-        return false;
-    }
-
-    std::sort(layerIds.begin(), layerIds.end());
-    layerIds.erase(std::unique(layerIds.begin(), layerIds.end()), layerIds.end());
-
-    auto& currentLayers = mSessionToLayers[sessionId];
-    if (currentLayers == layerIds) {
-        return true;
-    }
-
-    for (const int32_t oldLayer : currentLayers) {
-        if (std::find(layerIds.begin(), layerIds.end(), oldLayer) == layerIds.end()) {
-            unbindSessionFromLayer(oldLayer, sessionId);
-        }
-    }
-
-    for (const int32_t newLayer : layerIds) {
-        if (std::find(currentLayers.begin(), currentLayers.end(), newLayer) ==
-            currentLayers.end()) {
-            auto& sessions = mLayerToSessions[newLayer];
-            if (std::find(sessions.begin(), sessions.end(), sessionId) == sessions.end()) {
-                sessions.push_back(sessionId);
-            }
-            if (std::find(mUpdatedLayers.begin(), mUpdatedLayers.end(), newLayer) ==
-                mUpdatedLayers.end()) {
-                mUpdatedLayers.push_back(newLayer);
-            }
-        }
-    }
-
-    currentLayers = std::move(layerIds);
-    return true;
+    return sf_rs_session_layer_map_bind(mMap, sessionId, layerIds.data(), layerIds.size());
 }
 
 std::vector<int32_t> SessionLayerMap::getAssociatedSessions(const int32_t layerId) const {
-    if (const auto it = mLayerToSessions.find(layerId); it != mLayerToSessions.end()) {
-        return it->second;
+    const size_t len = sf_rs_session_layer_map_get_sessions_len(mMap, layerId);
+    if (len == 0) {
+        return {};
     }
-    return {};
+    std::vector<int32_t> out(len);
+    const size_t copied = sf_rs_session_layer_map_get_sessions(mMap, layerId, out.data(), len);
+    out.resize(copied);
+    return out;
 }
 
 bool SessionLayerMap::isLayerRelevant(const int32_t layerId) const {
-    return mLayerToSessions.contains(layerId);
+    return sf_rs_session_layer_map_is_layer_relevant(mMap, layerId);
 }
 
 std::vector<int32_t> SessionLayerMap::extractUpdatedLayers() {
-    std::vector<int32_t> updated = std::move(mUpdatedLayers);
-    mUpdatedLayers.clear();
-    return updated;
+    const size_t len = sf_rs_session_layer_map_updated_layers_len(mMap);
+    if (len == 0) {
+        return {};
+    }
+    std::vector<int32_t> out(len);
+    const size_t drained = sf_rs_session_layer_map_drain_updated_layers(mMap, out.data(), len);
+    out.resize(drained);
+    return out;
 }
 
 bool SessionLayerMap::isIdle() const {
-    return mLayerToSessions.empty() && mUpdatedLayers.empty() && mSessionToLayers.empty();
+    return sf_rs_session_layer_map_is_idle(mMap);
 }
 
 } // namespace android::adpf

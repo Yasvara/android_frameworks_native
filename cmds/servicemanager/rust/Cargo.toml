@@ -1,0 +1,20 @@
+[package]
+name = "servicemanager_rs"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[features]
+default = []
+yasvara_hw = []
+vendor = []
+recovery = []
+binder_bridge = []
+
+[lib]
+name = "servicemanager_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "servicemanager"
+path = "src/main.rs"

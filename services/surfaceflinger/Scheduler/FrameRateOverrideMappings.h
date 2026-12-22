@@ -21,7 +21,9 @@
 #include <scheduler/Fps.h>
 #include <sys/types.h>
 #include <map>
+#include <memory>
 #include <optional>
+#include <surfaceflinger_rs.h>
 
 #include "Utils/Dumper.h"
 
@@ -32,6 +34,11 @@ class FrameRateOverrideMappings {
     using UidToFrameRateOverride = std::map<uid_t, Fps>;
 
 public:
+    FrameRateOverrideMappings();
+    ~FrameRateOverrideMappings();
+    FrameRateOverrideMappings(const FrameRateOverrideMappings&) = delete;
+    FrameRateOverrideMappings& operator=(const FrameRateOverrideMappings&) = delete;
+
     std::optional<Fps> getFrameRateOverrideForUid(uid_t uid,
                                                   bool supportsFrameRateOverrideByContent) const
             EXCLUDES(mFrameRateOverridesLock);
@@ -45,21 +52,18 @@ public:
     void dump(utils::Dumper&) const;
 
 private:
-    size_t maxOverridesCount() const REQUIRES(mFrameRateOverridesLock) {
-        return std::max(
-                {mFrameRateOverridesByContent.size(), mFrameRateOverridesFromBackdoor.size()});
-    }
-
-    void dump(utils::Dumper&, std::string_view name, const UidToFrameRateOverride&) const;
+    size_t maxOverridesCount() const REQUIRES(mFrameRateOverridesLock);
+    void dumpTable(utils::Dumper&, std::string_view name, bool backdoor) const
+            REQUIRES(mFrameRateOverridesLock);
 
     // The frame rate override lists need their own mutex as they are being read
     // by SurfaceFlinger, Scheduler and EventThread (as a callback) to prevent deadlocks
     mutable std::mutex mFrameRateOverridesLock;
 
-    // mappings between a UID and a preferred refresh rate that this app would
-    // run at.
-    UidToFrameRateOverride mFrameRateOverridesByContent GUARDED_BY(mFrameRateOverridesLock);
-    UidToFrameRateOverride mFrameRateOverridesFromBackdoor GUARDED_BY(mFrameRateOverridesLock);
+    struct RustDeleter {
+        void operator()(SfRateMappings* ptr) const { sf_rs_rate_mappings_free(ptr); }
+    };
+    std::unique_ptr<SfRateMappings, RustDeleter> mMappings GUARDED_BY(mFrameRateOverridesLock);
 };
 
 } // namespace android::scheduler

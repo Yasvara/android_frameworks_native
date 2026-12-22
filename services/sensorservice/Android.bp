@@ -93,6 +93,7 @@ cc_library {
         "android.hardware.sensors-V3-ndk",
         "android.hardware.sensors@1.0-convert",
         "libaidlcommonsupport",
+        "libsensorservice_fusion_rs",
         "sensorservice_flags_c_lib",
         "aconfig_hardware_flags_c_lib",
     ],
@@ -115,21 +116,125 @@ cc_library_headers {
     visibility: ["//frameworks/native/services/sensorservice/fuzzer"],
 }
 
-cc_binary {
-    name: "sensorservice",
-
-    srcs: ["main_sensorservice.cpp"],
-
-    shared_libs: [
-        "libbinder",
-        "libsensorprivacy",
-        "libsensorservice",
-        "libutils",
+rust_library_rlib {
+    name: "libsensorservice_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    edition: "2024",
+    crate_name: "sensorservice_rs",
+    srcs: ["rust/src/lib.rs"],
+    features: [
+        "yasvara_hw",
+        "binder_bridge",
     ],
+    rustlibs: [
+        "libyasvara_hw",
+    ],
+}
 
+rust_ffi_static {
+    name: "libsensorservice_fusion_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    edition: "2024",
+    crate_name: "sensorservice_fusion_rs",
+    srcs: ["rust/src/lib.rs"],
+    features: [
+        "yasvara_hw",
+        "fusion_ffi",
+    ],
+    rustlibs: [
+        "libyasvara_hw",
+    ],
+    export_include_dirs: ["rust/bridge"],
+}
+
+cc_library_static {
+    name: "libsensorservice_rust_bridge",
+    srcs: [
+        "AidlSensorHalWrapper.cpp",
+        "SensorDeviceUtils.cpp",
+        "rust/bridge/sensorservice_bridge.cpp",
+    ],
+    local_include_dirs: [
+        "rust/bridge",
+        ".",
+    ],
     cflags: [
         "-Wall",
         "-Werror",
         "-Wextra",
+    ],
+    header_libs: [
+        "android.hardware.sensors@2.X-shared-utils",
+    ],
+    shared_libs: [
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "android.hardware.sensors@1.0",
+        "android.hardware.sensors@2.0",
+        "android.hardware.sensors@2.1",
+        "libbase",
+        "libbinder",
+        "libbinder_ndk",
+        "libcutils",
+        "libfmq",
+        "libhardware",
+        "libhardware_legacy",
+        "libhidlbase",
+        "liblog",
+        "libsensor",
+        "libsensorprivacy",
+        "libsensorservice",
+        "libutils",
+    ],
+    static_libs: [
+        "android.hardware.sensors-V1-convert",
+        "android.hardware.sensors-V3-ndk",
+        "android.hardware.sensors@1.0-convert",
+        "libaidlcommonsupport",
+    ],
+}
+
+rust_binary {
+    name: "sensorservice",
+    defaults: ["yasvara_hw_rust_defaults"],
+    edition: "2024",
+    crate_name: "sensorservice",
+    srcs: ["rust/src/main.rs"],
+    features: [
+        "yasvara_hw",
+        "binder_bridge",
+    ],
+    prefer_rlib: true,
+    rustlibs: [
+        "libsensorservice_rs",
+        "libyasvara_hw",
+    ],
+    static_libs: [
+        "libsensorservice_rust_bridge",
+        "android.hardware.sensors-V1-convert",
+        "android.hardware.sensors-V3-ndk",
+        "android.hardware.sensors@1.0-convert",
+        "libaidlcommonsupport",
+    ],
+    shared_libs: [
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "android.hardware.sensors@1.0",
+        "android.hardware.sensors@2.0",
+        "android.hardware.sensors@2.1",
+        "libbase",
+        "libbinder",
+        "libbinder_ndk",
+        "libc++",
+        "libcutils",
+        "libfmq",
+        "libhardware",
+        "libhardware_legacy",
+        "libhidlbase",
+        "liblog",
+        "libsensor",
+        "libsensorprivacy",
+        "libsensorservice",
+        "libutils",
     ],
 }

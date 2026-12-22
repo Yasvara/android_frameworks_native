@@ -289,11 +289,10 @@ bool KawaseBlurDualFilterV2::preservePrimaryOutputForSecondaryPass(
     if (mPinnedOutputWasKaca) {
         if (!mKacaUnprotectedTextures[0]) return false;
         if (!mKacaUnprotectedAuxTexture) {
-            const int32_t side = std::max(mKacaUnprotectedDisplaySize.width,
-                                          mKacaUnprotectedDisplaySize.height);
-            const int32_t dim = std::max(1, (side + 1) >> 1);
+            const int32_t auxW = std::max(1, (mKacaUnprotectedDisplaySize.width + 1) >> 1);
+            const int32_t auxH = std::max(1, (mKacaUnprotectedDisplaySize.height + 1) >> 1);
             mKacaUnprotectedAuxTexture =
-                    allocAuxTextureLocked(context, dim, dim, "YasvaraKacaDualFilterAux");
+                    allocAuxTextureLocked(context, auxW, auxH, "YasvaraKacaDualFilterAux");
             if (!mKacaUnprotectedAuxTexture) return false;
         }
         std::swap(mKacaUnprotectedTextures[0], mKacaUnprotectedAuxTexture);
@@ -434,8 +433,7 @@ void KawaseBlurDualFilterV2::ensureKacaPreallocatedLocked(SkiaGpuContext* contex
     }
 
     const uint64_t usageFlags = isProtected ? kProtectedUsageFlags : kUnprotectedUsageFlags;
-    const int32_t side = std::max(size.width, size.height);
-    displaySizeRef = ui::Size(side, side);
+    displaySizeRef = size;
     const bool hadExisting =
             (texturesRef[0] != nullptr || mKacaUnprotectedAuxTexture != nullptr);
     if (!isProtected && hadExisting) {
@@ -456,14 +454,16 @@ void KawaseBlurDualFilterV2::ensureKacaPreallocatedLocked(SkiaGpuContext* contex
             mPrimaryOutputPinned = false;
         }
     }
-    int32_t dim = side;
+    int32_t w = size.width;
+    int32_t h = size.height;
     for (int i = 0; i < kMaxDownscaleSurfaces; i++) {
-        dim = std::max(1, (dim + 1) >> 1);
-        sp<GraphicBuffer> buffer = sp<GraphicBuffer>::make(dim, dim, PIXEL_FORMAT_RGBA_8888, 1,
+        w = std::max(1, (w + 1) >> 1);
+        h = std::max(1, (h + 1) >> 1);
+        sp<GraphicBuffer> buffer = sp<GraphicBuffer>::make(w, h, PIXEL_FORMAT_RGBA_8888, 1,
                                                            usageFlags, "YasvaraKacaDualFilter");
         LOG_THREAD_STATE_AND_CRASH_IF(buffer->initCheck() != OK,
                                       "Failed to preallocate Kaca blur surface i=%d (%dx%d): %s",
-                                      i, dim, dim, statusToString(buffer->initCheck()).c_str());
+                                      i, w, h, statusToString(buffer->initCheck()).c_str());
         std::unique_ptr<SkiaBackendTexture> backendTexture =
                 context->makeBackendTexture(buffer->toAHardwareBuffer(), true);
         texturesRef[i] = std::make_shared<AutoBackendTexture::LocalRef>(std::move(backendTexture),

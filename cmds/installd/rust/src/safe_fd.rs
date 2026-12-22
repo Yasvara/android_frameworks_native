@@ -12,7 +12,7 @@ use std::mem::ManuallyDrop;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::FromRawFd;
 
-use crate::simd_path::validate_subpath;
+use crate::simd_path::{find_nul_neon, validate_subpath};
 
 // Architecture-accurate Linux open(2) flags.
 #[cfg(target_arch = "aarch64")]
@@ -197,9 +197,7 @@ pub fn drain_dir_fd(dir_fd: i32, depth: usize, removed: &mut u64) -> i32 {
             }
             let d_type = buf[pos + 18];
             let name_start = pos + 19;
-            let name_end = buf[name_start..pos + d_reclen]
-                .iter()
-                .position(|&b| b == 0)
+            let name_end = find_nul_neon(&buf[name_start..pos + d_reclen])
                 .map(|p| name_start + p)
                 .unwrap_or(pos + d_reclen);
             let name = &buf[name_start..name_end];

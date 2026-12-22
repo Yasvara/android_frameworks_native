@@ -22,6 +22,8 @@
 #include <common/trace.h>
 #include <compositionengine/impl/planner/Flattener.h>
 #include <compositionengine/impl/planner/LayerState.h>
+#include <ftl/small_vector.h>
+#include <surfaceflinger_rs.h>
 
 using time_point = std::chrono::steady_clock::time_point;
 using namespace std::chrono_literals;
@@ -222,30 +224,24 @@ void Flattener::dump(std::string& result) const {
 }
 
 size_t Flattener::calculateDisplayCost(const std::vector<const LayerState*>& layers) const {
-    Region coveredRegion;
-    size_t displayCost = 0;
-    bool hasClientComposition = false;
+    const size_t n = layers.size();
+    if (n == 0) {
+        return 0;
+    }
 
+    ftl::SmallVector<SfRectI32, 32> rects;
+    ftl::SmallVector<uint8_t, 32> isClient;
     for (const LayerState* layer : layers) {
-        coveredRegion.orSelf(layer->getDisplayFrame());
-
-        // Regardless of composition type, we always have to read each input once
-        displayCost += static_cast<size_t>(layer->getDisplayFrame().width() *
-                                           layer->getDisplayFrame().height());
-
-        hasClientComposition |= layer->getCompositionType() ==
-                aidl::android::hardware::graphics::composer3::Composition::CLIENT;
+        const Rect& df = layer->getDisplayFrame();
+        rects.push_back(SfRectI32{df.left, df.top, df.right, df.bottom});
+        isClient.push_back(layer->getCompositionType() ==
+                                           aidl::android::hardware::graphics::composer3::
+                                                   Composition::CLIENT
+                                   ? 1u
+                                   : 0u);
     }
 
-    if (hasClientComposition) {
-        // If there is client composition, the client target buffer has to be both written by the
-        // GPU and read by the DPU, so we pay its cost twice
-        displayCost += 2 *
-                static_cast<size_t>(coveredRegion.bounds().width() *
-                                    coveredRegion.bounds().height());
-    }
-
-    return displayCost;
+    return sf_rs_planner_display_cost(rects.data(), isClient.data(), n);
 }
 
 void Flattener::resetActivities(NonBufferHash hash, time_point now) {

@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -130,21 +131,25 @@ void LayerHistory::deregisterLayer(Layer* layer) {
 void LayerHistory::record(int32_t id, const LayerProps& layerProps, nsecs_t presentTime,
                           nsecs_t now, LayerUpdateType updateType) {
     std::lock_guard lock(mLock);
-    auto [found, layerPair] = findLayer(id);
-    if (found == LayerStatus::NotFound) {
+    if (auto it = mActiveLayerInfos.find(id); it != mActiveLayerInfos.end()) {
+        it->second.second->setLastPresentTime(presentTime, now, updateType, mModeChangePending,
+                                              layerProps);
+        return;
+    }
+
+    auto it = mInactiveLayerInfos.find(id);
+    if (it == mInactiveLayerInfos.end()) {
         // Offscreen layer
         ALOGV("%s: %d not registered", __func__, id);
         return;
     }
 
-    auto& info = layerPair->second;
+    auto& info = it->second.second;
     info->setLastPresentTime(presentTime, now, updateType, mModeChangePending, layerProps);
 
     // Activate layer if inactive.
-    if (found == LayerStatus::LayerInInactiveMap) {
-        mActiveLayerInfos.try_emplace(id, layerPair->first, std::move(info));
-        mInactiveLayerInfos.erase(id);
-    }
+    mActiveLayerInfos.try_emplace(id, it->second.first, std::move(info));
+    mInactiveLayerInfos.erase(it);
 }
 
 void LayerHistory::setDefaultFrameRateCompatibility(int32_t id,
@@ -169,20 +174,25 @@ void LayerHistory::setDefaultFrameRateCompatibility(int32_t id,
 void LayerHistory::setLayerProperties(int32_t id, const LayerProps& properties) {
     std::lock_guard lock(mLock);
 
-    auto [found, layerPair] = findLayer(id);
-    if (found == LayerStatus::NotFound) {
+    if (auto it = mActiveLayerInfos.find(id); it != mActiveLayerInfos.end()) {
+        it->second.second->setProperties(properties);
+        return;
+    }
+
+    auto it = mInactiveLayerInfos.find(id);
+    if (it == mInactiveLayerInfos.end()) {
         // Offscreen layer
         ALOGV("%s: %d not registered", __func__, id);
         return;
     }
 
-    auto& info = layerPair->second;
+    auto& info = it->second.second;
     info->setProperties(properties);
 
     // Activate layer if inactive and visible.
-    if (found == LayerStatus::LayerInInactiveMap && info->isVisible()) {
-        mActiveLayerInfos.try_emplace(id, layerPair->first, std::move(info));
-        mInactiveLayerInfos.erase(id);
+    if (info->isVisible()) {
+        mActiveLayerInfos.try_emplace(id, it->second.first, std::move(info));
+        mInactiveLayerInfos.erase(it);
     }
 }
 
@@ -193,6 +203,7 @@ auto LayerHistory::summarize(nsecs_t now) -> Summary {
     std::lock_guard lock(mLock);
 
     partitionLayers(now);
+    summary.reserve(mActiveLayerInfos.size());
 
     for (const auto& [key, value] : mActiveLayerInfos) {
         auto& info = value.second;
@@ -202,7 +213,10 @@ auto LayerHistory::summarize(nsecs_t now) -> Summary {
         ALOGV("%s has priority: %d %s focused", info->getName().c_str(), frameRateSelectionPriority,
               layerFocused ? "" : "not");
 
-        SFTRACE_FORMAT("%s", info->getName().c_str());
+        std::optional<::android::ScopedTrace> layerTrace;
+        if (CC_UNLIKELY(SFTRACE_ENABLED())) {
+            layerTrace.emplace("%s", info->getName().c_str());
+        }
         const auto votes = info->getRefreshRateVote(now);
         for (LayerInfo::LayerVote vote : votes) {
             if (vote.isNoVote()) {
@@ -331,13 +345,16 @@ void LayerHistory::partitionLayers(nsecs_t now) {
             // 2. setFrameRate vote
             // 3. Game default frame rate override
 
-            const auto& [gameModeFrameRateOverride, gameDefaultFrameRateOverride] =
-                    getGameFrameRateOverrideLocked(info->getOwnerUid());
+            const auto [gameModeFrameRateOverride, gameDefaultFrameRateOverride] =
+                    CC_LIKELY(mGameFrameRateOverride.empty())
+                            ? std::pair<Fps, Fps>(Fps(), Fps())
+                            : getGameFrameRateOverrideLocked(info->getOwnerUid());
 
+            const bool isVisible = info->isVisible();
             const auto gameFrameRateOverrideVoteType =
-                    info->isVisible() ? LayerVoteType::ExplicitDefault : LayerVoteType::NoVote;
+                    isVisible ? LayerVoteType::ExplicitDefault : LayerVoteType::NoVote;
 
-            const auto setFrameRateVoteType = info->isVisible() ? voteType : LayerVoteType::NoVote;
+            const auto setFrameRateVoteType = isVisible ? voteType : LayerVoteType::NoVote;
 
             const bool hasSetFrameRateOpinion =
                     frameRate.isValuelessType() || frameRate.vote.rate.isValid();
@@ -346,6 +363,7 @@ void LayerHistory::partitionLayers(nsecs_t now) {
             const bool hasFrameRateOpinionAboveGameDefault =
                     hasSetFrameRateOpinion || hasCategoryOpinion;
             const bool hasFrameRateOpinionArr = frameRate.isValid() && !frameRate.isNoVote();
+            const bool isVoteValidForMrr = frameRate.isVoteValidForMrr(isVrrDisplay);
 
             if (gameModeFrameRateOverride.isValid()) {
                 info->setLayerVote({gameFrameRateOverrideVoteType, gameModeFrameRateOverride});
@@ -354,8 +372,7 @@ void LayerHistory::partitionLayers(nsecs_t now) {
                     trace(*info, gameFrameRateOverrideVoteType,
                           gameModeFrameRateOverride.getIntValue());
                 }
-            } else if (hasFrameRateOpinionAboveGameDefault &&
-                       frameRate.isVoteValidForMrr(isVrrDisplay)) {
+            } else if (hasFrameRateOpinionAboveGameDefault && isVoteValidForMrr) {
                 info->setLayerVote({setFrameRateVoteType,
                                     isValuelessVote ? 0_Hz : frameRate.vote.rate,
                                     frameRate.vote.seamlessness, frameRate.category});
@@ -369,7 +386,7 @@ void LayerHistory::partitionLayers(nsecs_t now) {
                     trace(*info, gameFrameRateOverrideVoteType,
                           gameDefaultFrameRateOverride.getIntValue());
                 }
-            } else if (hasFrameRateOpinionArr && frameRate.isVoteValidForMrr(isVrrDisplay)) {
+            } else if (hasFrameRateOpinionArr && isVoteValidForMrr) {
                 // This allows NoPreference votes on ARR devices after considering the
                 // gameDefaultFrameRateOverride (above).
                 info->setLayerVote({setFrameRateVoteType,
@@ -379,7 +396,7 @@ void LayerHistory::partitionLayers(nsecs_t now) {
                     trace(*info, gameFrameRateOverrideVoteType, frameRate.vote.rate.getIntValue());
                 }
             } else {
-                if (hasFrameRateOpinionArr && !frameRate.isVoteValidForMrr(isVrrDisplay)) {
+                if (hasFrameRateOpinionArr && !isVoteValidForMrr) {
                     if (CC_UNLIKELY(SFTRACE_ENABLED())) {
                         SFTRACE_FORMAT_INSTANT("Reset layer to ignore explicit vote on MRR %s: %s "
                                                "%s %s",
@@ -467,10 +484,14 @@ void LayerHistory::updateGameModeFrameRateOverride(FrameRateOverride frameRateOv
     if (frameRateOverride.frameRateHz != 0.f) {
         mGameFrameRateOverride[uid].first = Fps::fromValue(frameRateOverride.frameRateHz);
     } else {
-        if (mGameFrameRateOverride[uid].second.getValue() == 0.f) {
-            mGameFrameRateOverride.erase(uid);
+        const auto it = mGameFrameRateOverride.find(uid);
+        if (it == mGameFrameRateOverride.end()) {
+            return;
+        }
+        if (it->second.second.getValue() == 0.f) {
+            mGameFrameRateOverride.erase(it);
         } else {
-            mGameFrameRateOverride[uid].first = Fps();
+            it->second.first = Fps();
         }
     }
 }
@@ -481,10 +502,14 @@ void LayerHistory::updateGameDefaultFrameRateOverride(FrameRateOverride frameRat
     if (frameRateOverride.frameRateHz != 0.f) {
         mGameFrameRateOverride[uid].second = Fps::fromValue(frameRateOverride.frameRateHz);
     } else {
-        if (mGameFrameRateOverride[uid].first.getValue() == 0.f) {
-            mGameFrameRateOverride.erase(uid);
+        const auto it = mGameFrameRateOverride.find(uid);
+        if (it == mGameFrameRateOverride.end()) {
+            return;
+        }
+        if (it->second.first.getValue() == 0.f) {
+            mGameFrameRateOverride.erase(it);
         } else {
-            mGameFrameRateOverride[uid].second = Fps();
+            it->second.second = Fps();
         }
     }
 }

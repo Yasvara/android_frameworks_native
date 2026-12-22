@@ -29,6 +29,10 @@
 #include "Debug.h"
 #include "Static.h"
 
+#ifdef YASVARA_BINDER_RUST_CORE
+#include "yasvara_binder_core.h"
+#endif
+
 // ---------------------------------------------------------------------------
 
 namespace android {
@@ -164,7 +168,12 @@ status_t BufferedTextOutput::print(const char* txt, size_t len)
     while (txt < end) {
         // Find the next line.
         const char* first = txt;
+#ifdef YASVARA_BINDER_RUST_CORE
+        txt += yasvara_binder_find_first_newline(
+                reinterpret_cast<const uint8_t*>(txt), static_cast<size_t>(end - txt));
+#else
         while (txt < end && *txt != '\n') txt++;
+#endif
         
         // Include this and all following empty lines.
         while (txt < end && *txt == '\n') txt++;
@@ -184,9 +193,20 @@ status_t BufferedTextOutput::print(const char* txt, size_t len)
                 
                 // Slurp up all of the lines.
                 const char* lastLine = txt;
+#ifdef YASVARA_BINDER_RUST_CORE
+                if (txt < end) {
+                    const ssize_t lastNl = yasvara_binder_find_last_newline(
+                            reinterpret_cast<const uint8_t*>(txt),
+                            static_cast<size_t>(end - txt));
+                    if (lastNl > 0) {
+                        lastLine = txt + lastNl;
+                    }
+                }
+#else
                 while (txt < end) {
                     if (*txt++ == '\n') lastLine = txt;
                 }
+#endif
                 struct iovec vec;
                 vec.iov_base = (void*)first;
                 vec.iov_len = lastLine-first;

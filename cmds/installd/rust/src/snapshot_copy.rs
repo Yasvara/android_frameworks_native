@@ -169,6 +169,12 @@ fn copy_xattrs_fd(src_fd: i32, dst_fd: i32) {
     }
 }
 
+/// Recursively snapshot/copy a directory tree using zero-copy `copy_file_range`
+/// (with 128 KiB read/write fallback), preserving permissions, symlinks, and optional xattrs.
+pub fn snapshot_tree(src: &Path, dst: &Path, preserve_xattrs: bool) -> Result<SnapshotStatsC, i32> {
+    copy_tree_inner(src, dst, preserve_xattrs)
+}
+
 fn copy_tree_inner(src: &Path, dst: &Path, preserve_xattrs: bool) -> Result<SnapshotStatsC, i32> {
     let src_meta = fs::symlink_metadata(src).map_err(|e| -e.raw_os_error().unwrap_or(ENOENT))?;
     if !src_meta.is_dir() {

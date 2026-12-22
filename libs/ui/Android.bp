@@ -79,6 +79,10 @@ cc_library_static {
         windows: {
             enabled: true,
         },
+        android_arm64: {
+            whole_static_libs: ["libyasvara_ui_core"],
+            cflags: ["-DYASVARA_UI_RUST_CORE=1"],
+        },
     },
 
     defaults: [
@@ -230,6 +234,10 @@ cc_library_shared {
             ],
             exclude_shared_libs: [
             ],
+        },
+        android_arm64: {
+            cflags: ["-DYASVARA_UI_RUST_CORE=1"],
+            local_include_dirs: ["hotpath_rs/include"],
         },
     },
 

@@ -18,29 +18,33 @@
 #include "SmallAreaDetectionAllowMappings.h"
 
 namespace android::scheduler {
+SmallAreaDetectionAllowMappings::SmallAreaDetectionAllowMappings()
+      : mMap(sf_rs_uid_f32_map_new()) {}
+SmallAreaDetectionAllowMappings::~SmallAreaDetectionAllowMappings() = default;
+
 void SmallAreaDetectionAllowMappings::update(
         std::vector<std::pair<int32_t, float>>& appIdThresholdMappings) {
     std::lock_guard lock(mLock);
-    mMap.clear();
-    for (std::pair<int32_t, float> row : appIdThresholdMappings) {
-        if (!isValidThreshold(row.second)) continue;
-
-        mMap.emplace(row.first, row.second);
+    std::vector<SfUidFloatEntry> flat;
+    flat.reserve(appIdThresholdMappings.size());
+    for (const auto& [appId, threshold] : appIdThresholdMappings) {
+        flat.push_back(SfUidFloatEntry{static_cast<uint32_t>(appId), threshold});
     }
+    sf_rs_uid_f32_map_replace_if_valid(mMap.get(), flat.data(), flat.size(), 0.0f, 1.0f);
 }
 
 void SmallAreaDetectionAllowMappings::setThresholdForAppId(int32_t appId, float threshold) {
     if (!isValidThreshold(threshold)) return;
 
     std::lock_guard lock(mLock);
-    mMap.emplace(appId, threshold);
+    sf_rs_uid_f32_map_insert_if_absent(mMap.get(), static_cast<uint32_t>(appId), threshold);
 }
 
 std::optional<float> SmallAreaDetectionAllowMappings::getThresholdForAppId(int32_t appId) {
     std::lock_guard lock(mLock);
-    const auto iter = mMap.find(appId);
-    if (iter != mMap.end()) {
-        return iter->second;
+    float threshold = 0.f;
+    if (sf_rs_uid_f32_map_get(mMap.get(), static_cast<uint32_t>(appId), &threshold)) {
+        return threshold;
     }
     return std::nullopt;
 }

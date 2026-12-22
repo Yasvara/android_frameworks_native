@@ -52,18 +52,17 @@ class MergeableHierarchy;
 // The builder also uses a fast path to update
 // snapshots when there are only buffer updates.
 class LayerSnapshotBuilder {
-private:
+public:
     static LayerSnapshot getRootSnapshot();
 
-public:
     enum class ForceUpdateFlags {
         NONE,
         ALL,
         HIERARCHY,
     };
     struct Args {
-        LayerHierarchy root;
-        std::optional<LayerHierarchy> offscreenRoot;
+        const LayerHierarchy& root;
+        const LayerHierarchy* offscreenRoot = nullptr;
         const LayerLifecycleManager& layerLifecycleManager;
         ForceUpdateFlags forceUpdate = ForceUpdateFlags::NONE;
         bool includeMetadata = false;
@@ -73,11 +72,11 @@ public:
         const ShadowSettings& globalShadowSettings;
         bool forceFullDamage = false;
         std::optional<FloatRect> parentCrop = std::nullopt;
-        std::unordered_set<uint32_t> excludeLayerIds;
+        const std::unordered_set<uint32_t>* excludeLayerIds = nullptr;
         const std::unordered_map<std::string, bool>& supportedLayerGenericMetadata;
         const std::unordered_map<std::string, uint32_t>& genericLayerMetadataKeyMap;
         bool skipRoundCornersWhenProtected = false;
-        LayerSnapshot rootSnapshot = getRootSnapshot();
+        const LayerSnapshot* rootSnapshot = nullptr;
         caching::MergeableHierarchyManager* mergeableHierarchyManager = nullptr;
         OoprServer* ooprServer = nullptr;
         uint32_t exclusionMask = 0;

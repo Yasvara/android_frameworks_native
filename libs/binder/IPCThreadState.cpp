@@ -23,6 +23,10 @@
 #include <binder/ProcessState.h>
 #include <binder/TextOutput.h>
 
+#ifdef YASVARA_BINDER_RUST_CORE
+#include "yasvara_binder_core.h"
+#endif
+
 #if defined(__ANDROID__) && !defined(__TRUSTY__)
 #define PCC_LOGGING
 #endif
@@ -1003,8 +1007,14 @@ status_t IPCThreadState::transact(int32_t handle,
 void IPCThreadState::incStrongHandle(int32_t handle, BpBinder *proxy)
 {
     LOG_REMOTEREFS("IPCThreadState::incStrongHandle(%d)\n", handle);
+#ifdef YASVARA_BINDER_RUST_CORE
+    uint8_t packed[2 * sizeof(int32_t)];
+    yasvara_binder_pack_handle_cmd(packed, BC_ACQUIRE, handle);
+    mOut.write(packed, sizeof(packed));
+#else
     mOut.writeInt32(BC_ACQUIRE);
     mOut.writeInt32(handle);
+#endif
     if (!flushIfNeeded()) {
         // Create a temp reference until the driver has handled this command.
         proxy->incStrong(mProcess.get());
@@ -1015,16 +1025,28 @@ void IPCThreadState::incStrongHandle(int32_t handle, BpBinder *proxy)
 void IPCThreadState::decStrongHandle(int32_t handle)
 {
     LOG_REMOTEREFS("IPCThreadState::decStrongHandle(%d)\n", handle);
+#ifdef YASVARA_BINDER_RUST_CORE
+    uint8_t packed[2 * sizeof(int32_t)];
+    yasvara_binder_pack_handle_cmd(packed, BC_RELEASE, handle);
+    mOut.write(packed, sizeof(packed));
+#else
     mOut.writeInt32(BC_RELEASE);
     mOut.writeInt32(handle);
+#endif
     flushIfNeeded();
 }
 
 void IPCThreadState::incWeakHandle(int32_t handle, BpBinder *proxy)
 {
     LOG_REMOTEREFS("IPCThreadState::incWeakHandle(%d)\n", handle);
+#ifdef YASVARA_BINDER_RUST_CORE
+    uint8_t packed[2 * sizeof(int32_t)];
+    yasvara_binder_pack_handle_cmd(packed, BC_INCREFS, handle);
+    mOut.write(packed, sizeof(packed));
+#else
     mOut.writeInt32(BC_INCREFS);
     mOut.writeInt32(handle);
+#endif
     if (!flushIfNeeded()) {
         // Create a temp reference until the driver has handled this command.
         proxy->getWeakRefs()->incWeak(mProcess.get());
@@ -1035,8 +1057,14 @@ void IPCThreadState::incWeakHandle(int32_t handle, BpBinder *proxy)
 void IPCThreadState::decWeakHandle(int32_t handle)
 {
     LOG_REMOTEREFS("IPCThreadState::decWeakHandle(%d)\n", handle);
+#ifdef YASVARA_BINDER_RUST_CORE
+    uint8_t packed[2 * sizeof(int32_t)];
+    yasvara_binder_pack_handle_cmd(packed, BC_DECREFS, handle);
+    mOut.write(packed, sizeof(packed));
+#else
     mOut.writeInt32(BC_DECREFS);
     mOut.writeInt32(handle);
+#endif
     flushIfNeeded();
 }
 
@@ -1056,17 +1084,31 @@ void IPCThreadState::expungeHandle(int32_t handle, IBinder* binder)
 
 status_t IPCThreadState::requestDeathNotification(int32_t handle, BpBinder* proxy)
 {
+#ifdef YASVARA_BINDER_RUST_CORE
+    uint8_t packed[2 * sizeof(int32_t) + sizeof(uint64_t)];
+    yasvara_binder_pack_handle_cookie_cmd(packed, BC_REQUEST_DEATH_NOTIFICATION, handle,
+                                          reinterpret_cast<uintptr_t>(proxy));
+    mOut.write(packed, sizeof(packed));
+#else
     mOut.writeInt32(BC_REQUEST_DEATH_NOTIFICATION);
     mOut.writeInt32((int32_t)handle);
     mOut.writePointer((uintptr_t)proxy);
+#endif
     return NO_ERROR;
 }
 
 status_t IPCThreadState::clearDeathNotification(int32_t handle, BpBinder* proxy)
 {
+#ifdef YASVARA_BINDER_RUST_CORE
+    uint8_t packed[2 * sizeof(int32_t) + sizeof(uint64_t)];
+    yasvara_binder_pack_handle_cookie_cmd(packed, BC_CLEAR_DEATH_NOTIFICATION, handle,
+                                          reinterpret_cast<uintptr_t>(proxy));
+    mOut.write(packed, sizeof(packed));
+#else
     mOut.writeInt32(BC_CLEAR_DEATH_NOTIFICATION);
     mOut.writeInt32((int32_t)handle);
     mOut.writePointer((uintptr_t)proxy);
+#endif
     return NO_ERROR;
 }
 
@@ -1077,9 +1119,16 @@ status_t IPCThreadState::addFrozenStateChangeCallback(int32_t handle, BpBinder* 
         return INVALID_OPERATION;
     }
     proxy->getWeakRefs()->incWeak(proxy);
+#ifdef YASVARA_BINDER_RUST_CORE
+    uint8_t packed[2 * sizeof(int32_t) + sizeof(uint64_t)];
+    yasvara_binder_pack_handle_cookie_cmd(packed, BC_REQUEST_FREEZE_NOTIFICATION, handle,
+                                          reinterpret_cast<uintptr_t>(proxy));
+    mOut.write(packed, sizeof(packed));
+#else
     mOut.writeInt32(BC_REQUEST_FREEZE_NOTIFICATION);
     mOut.writeInt32((int32_t)handle);
     mOut.writePointer((uintptr_t)proxy);
+#endif
 
     if (!mIsProcessingPostWriteDerefs) {
         if (status_t res = flushCommands(); res != OK) {
@@ -1095,9 +1144,16 @@ status_t IPCThreadState::removeFrozenStateChangeCallback(int32_t handle, BpBinde
     if (!isSupported) {
         return INVALID_OPERATION;
     }
+#ifdef YASVARA_BINDER_RUST_CORE
+    uint8_t packed[2 * sizeof(int32_t) + sizeof(uint64_t)];
+    yasvara_binder_pack_handle_cookie_cmd(packed, BC_CLEAR_FREEZE_NOTIFICATION, handle,
+                                          reinterpret_cast<uintptr_t>(proxy));
+    mOut.write(packed, sizeof(packed));
+#else
     mOut.writeInt32(BC_CLEAR_FREEZE_NOTIFICATION);
     mOut.writeInt32((int32_t)handle);
     mOut.writePointer((uintptr_t)proxy);
+#endif
 
     if (!mIsProcessingPostWriteDerefs) {
         if (status_t res = flushCommands(); res != OK) {
@@ -1242,6 +1298,23 @@ status_t IPCThreadState::talkWithDriver(bool doReceive)
 
     binder_write_read bwr;
 
+#ifdef YASVARA_BINDER_RUST_CORE
+    const bool needRead = mIn.dataPosition() >= mIn.dataSize();
+    uint64_t bwrWriteSize = 0;
+    uint64_t bwrWriteBuf = 0;
+    uint64_t bwrReadSize = 0;
+    uint64_t bwrReadBuf = 0;
+    const bool hasWork = yasvara_binder_bwr_prepare(
+            doReceive, mIn.dataPosition(), mIn.dataSize(), mIn.dataCapacity(),
+            reinterpret_cast<uint64_t>(mIn.data()), mOut.dataSize(),
+            reinterpret_cast<uint64_t>(mOut.data()), &bwrWriteSize, &bwrWriteBuf,
+            &bwrReadSize, &bwrReadBuf);
+    bwr.write_size = bwrWriteSize;
+    bwr.write_buffer = bwrWriteBuf;
+    bwr.read_size = bwrReadSize;
+    bwr.read_buffer = bwrReadBuf;
+    const size_t outAvail = static_cast<size_t>(bwrWriteSize);
+#else
     // Is the read buffer empty?
     const bool needRead = mIn.dataPosition() >= mIn.dataSize();
 
@@ -1261,6 +1334,7 @@ status_t IPCThreadState::talkWithDriver(bool doReceive)
         bwr.read_size = 0;
         bwr.read_buffer = 0;
     }
+#endif
 
     IF_LOG_COMMANDS() {
         String8 logStream;
@@ -1277,7 +1351,11 @@ status_t IPCThreadState::talkWithDriver(bool doReceive)
     }
 
     // Return immediately if there is nothing to do.
+#ifdef YASVARA_BINDER_RUST_CORE
+    if (!hasWork) return NO_ERROR;
+#else
     if ((bwr.write_size == 0) && (bwr.read_size == 0)) return NO_ERROR;
+#endif
 
     bwr.write_consumed = 0;
     bwr.read_consumed = 0;
@@ -1345,6 +1423,36 @@ status_t IPCThreadState::talkWithDriver(bool doReceive)
 status_t IPCThreadState::writeTransactionData(int32_t cmd, uint32_t binderFlags,
     int32_t handle, uint32_t code, const Parcel& data, status_t* statusBuffer)
 {
+#ifdef YASVARA_BINDER_RUST_CORE
+    static_assert(sizeof(binder_transaction_data) == 64,
+                  "binder_transaction_data size mismatch");
+    uint32_t flags = binderFlags;
+    uint64_t dataPtr = 0;
+    uint64_t dataSize = 0;
+    uint64_t offsetsPtr = 0;
+    uint64_t offsetsSize = 0;
+
+    const status_t err = data.errorCheck();
+    if (err == NO_ERROR) {
+        dataSize = data.ipcDataSize();
+        dataPtr = data.ipcData();
+        offsetsSize = data.ipcObjectsCount() * sizeof(binder_size_t);
+        offsetsPtr = data.ipcObjects();
+    } else if (statusBuffer) {
+        flags |= TF_STATUS_CODE;
+        *statusBuffer = err;
+        dataSize = sizeof(status_t);
+        dataPtr = reinterpret_cast<uintptr_t>(statusBuffer);
+    } else {
+        return (mLastError = err);
+    }
+
+    uint8_t packed[sizeof(int32_t) + sizeof(binder_transaction_data)];
+    yasvara_binder_pack_transaction_cmd(packed, cmd, flags, handle, code,
+                                        dataPtr, dataSize, offsetsPtr, offsetsSize);
+    mOut.write(packed, sizeof(packed));
+    return NO_ERROR;
+#else
     binder_transaction_data tr;
 
     tr.target.ptr = 0; /* Don't pass uninitialized stack data to a remote process */
@@ -1376,6 +1484,7 @@ status_t IPCThreadState::writeTransactionData(int32_t cmd, uint32_t binderFlags,
     mOut.write(&tr, sizeof(tr));
 
     return NO_ERROR;
+#endif
 }
 
 [[clang::no_destroy]] sp<BBinder> the_context_object;
@@ -1410,9 +1519,19 @@ status_t IPCThreadState::executeCommand(int32_t cmd)
             LOG_REMOTEREFS("BR_ACQUIRE from driver on %p", obj);
             obj->printRefs();
         }
+#ifdef YASVARA_BINDER_RUST_CORE
+        {
+            uint8_t packed[sizeof(int32_t) + 2 * sizeof(uint64_t)];
+            yasvara_binder_pack_ref_done_cmd(packed, BC_ACQUIRE_DONE,
+                                             reinterpret_cast<uintptr_t>(refs),
+                                             reinterpret_cast<uintptr_t>(obj));
+            mOut.write(packed, sizeof(packed));
+        }
+#else
         mOut.writeInt32(BC_ACQUIRE_DONE);
         mOut.writePointer((uintptr_t)refs);
         mOut.writePointer((uintptr_t)obj);
+#endif
         break;
 
     case BR_RELEASE:
@@ -1432,9 +1551,19 @@ status_t IPCThreadState::executeCommand(int32_t cmd)
         refs = (RefBase::weakref_type*)mIn.readPointer();
         obj = (BBinder*)mIn.readPointer();
         refs->incWeak(mProcess.get());
+#ifdef YASVARA_BINDER_RUST_CORE
+        {
+            uint8_t packed[sizeof(int32_t) + 2 * sizeof(uint64_t)];
+            yasvara_binder_pack_ref_done_cmd(packed, BC_INCREFS_DONE,
+                                             reinterpret_cast<uintptr_t>(refs),
+                                             reinterpret_cast<uintptr_t>(obj));
+            mOut.write(packed, sizeof(packed));
+        }
+#else
         mOut.writeInt32(BC_INCREFS_DONE);
         mOut.writePointer((uintptr_t)refs);
         mOut.writePointer((uintptr_t)obj);
+#endif
         break;
 
     case BR_DECREFS:
@@ -1460,8 +1589,15 @@ status_t IPCThreadState::executeCommand(int32_t cmd)
                        "BR_ATTEMPT_ACQUIRE: object %p does not match cookie %p (expected %p)",
                        refs, obj, refs->refBase());
 
+#ifdef YASVARA_BINDER_RUST_CORE
+            if (void* out = mOut.writeInplace(8)) {
+                yasvara_binder_pack_handle_cmd(static_cast<uint8_t*>(out),
+                                               BC_ACQUIRE_RESULT, (int32_t)success);
+            }
+#else
             mOut.writeInt32(BC_ACQUIRE_RESULT);
             mOut.writeInt32((int32_t)success);
+#endif
         }
         break;
 
@@ -1617,8 +1753,16 @@ status_t IPCThreadState::executeCommand(int32_t cmd)
         {
             BpBinder *proxy = (BpBinder*)mIn.readPointer();
             proxy->sendObituary();
+#ifdef YASVARA_BINDER_RUST_CORE
+            if (void* out = mOut.writeInplace(12)) {
+                yasvara_binder_pack_free_buffer_cmd(static_cast<uint8_t*>(out),
+                                                    BC_DEAD_BINDER_DONE,
+                                                    static_cast<uint64_t>((uintptr_t)proxy));
+            }
+#else
             mOut.writeInt32(BC_DEAD_BINDER_DONE);
             mOut.writePointer((uintptr_t)proxy);
+#endif
         }
         break;
 
@@ -1639,8 +1783,16 @@ status_t IPCThreadState::executeCommand(int32_t cmd)
             BpBinder* proxy = (BpBinder*)info.cookie;
             proxy->getPrivateAccessor().onFrozenStateChanged(info.is_frozen);
 
+#ifdef YASVARA_BINDER_RUST_CORE
+            if (void* out = mOut.writeInplace(12)) {
+                yasvara_binder_pack_free_buffer_cmd(static_cast<uint8_t*>(out),
+                                                    BC_FREEZE_NOTIFICATION_DONE,
+                                                    static_cast<uint64_t>(info.cookie));
+            }
+#else
             mOut.writeInt32(BC_FREEZE_NOTIFICATION_DONE);
             mOut.writePointer(info.cookie);
+#endif
         }
         break;
 
@@ -1855,8 +2007,15 @@ void IPCThreadState::freeBuffer(const uint8_t* data, size_t /*dataSize*/,
     }
     ALOG_ASSERT(data != NULL, "Called with NULL data");
     IPCThreadState* state = self();
+#ifdef YASVARA_BINDER_RUST_CORE
+    uint8_t packed[sizeof(int32_t) + sizeof(uint64_t)];
+    yasvara_binder_pack_free_buffer_cmd(packed, BC_FREE_BUFFER,
+                                        reinterpret_cast<uintptr_t>(data));
+    state->mOut.write(packed, sizeof(packed));
+#else
     state->mOut.writeInt32(BC_FREE_BUFFER);
     state->mOut.writePointer((uintptr_t)data);
+#endif
     state->flushIfNeeded();
 }
 

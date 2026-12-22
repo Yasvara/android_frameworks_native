@@ -54,6 +54,10 @@
 #include "Static.h"
 #include "Utils.h"
 
+#ifdef YASVARA_BINDER_RUST_CORE
+#include "yasvara_binder_core.h"
+#endif
+
 // A lot of code in this file uses definitions from the
 // Linux kernel header for Binder <linux/android/binder.h>
 // which is included indirectly via "binder_module.h".
@@ -87,10 +91,18 @@ typedef uintptr_t binder_uintptr_t;
 #define PAD_SIZE_UNSAFE(s) (((s) + 3) & ~3UL)
 
 static size_t pad_size(size_t s) {
+#ifdef YASVARA_BINDER_RUST_CORE
+    const size_t padded = yasvara_binder_pad_size(s);
+    if (padded == std::numeric_limits<size_t>::max()) {
+        LOG_ALWAYS_FATAL("pad size too big %zu", s);
+    }
+    return padded;
+#else
     if (s > (std::numeric_limits<size_t>::max() - 3)) {
         LOG_ALWAYS_FATAL("pad size too big %zu", s);
     }
     return PAD_SIZE_UNSAFE(s);
+#endif
 }
 
 namespace android {
@@ -637,7 +649,11 @@ status_t Parcel::appendFrom(const Parcel* parcel, size_t offset, size_t len) {
     }
 
     // append data
+#ifdef YASVARA_BINDER_RUST_CORE
+    yasvara_binder_copy_bytes(mData + mDataPos, data + offset, len);
+#else
     memcpy(mData + mDataPos, data + offset, len);
+#endif
     mDataPos += len;
     if (mDataPos > mDataSize) mDataSize = mDataPos;
 
@@ -651,6 +667,11 @@ status_t Parcel::appendFrom(const Parcel* parcel, size_t offset, size_t len) {
         const binder_size_t* objects = otherKernelFields->mObjects;
         size_t size = otherKernelFields->mObjectsSize;
         // Count objects in range
+#ifdef YASVARA_BINDER_RUST_CORE
+        int numObjects = static_cast<int>(yasvara_binder_count_objects_in_range(
+                reinterpret_cast<const uint64_t*>(objects), size, offset, len,
+                sizeof(flat_binder_object)));
+#else
         int numObjects = 0;
         for (int i = 0; i < (int)size; i++) {
             size_t pos = objects[i];
@@ -658,6 +679,7 @@ status_t Parcel::appendFrom(const Parcel* parcel, size_t offset, size_t len) {
                 numObjects++;
             }
         }
+#endif
         if (numObjects > 0) {
             const sp<ProcessState> proc(ProcessState::self());
             // grow objects
@@ -840,7 +862,11 @@ int Parcel::compareData(const Parcel& other) const {
     if (size != other.dataSize()) {
         return size < other.dataSize() ? -1 : 1;
     }
+#ifdef YASVARA_BINDER_RUST_CORE
+    return yasvara_binder_compare_bytes(data(), other.data(), size);
+#else
     return memcmp(data(), other.data(), size);
+#endif
 }
 
 status_t Parcel::compareDataInRange(size_t thisOffset, const Parcel& other, size_t otherOffset,
@@ -858,7 +884,11 @@ status_t Parcel::compareDataInRange(size_t thisOffset, const Parcel& other, size
     if (__builtin_add_overflow(otherOffset, len, &otherLimit) || otherLimit > other.mDataSize) {
         return BAD_VALUE;
     }
+#ifdef YASVARA_BINDER_RUST_CORE
+    *result = yasvara_binder_compare_bytes(data() + thisOffset, other.data() + otherOffset, len);
+#else
     *result = memcmp(data() + thisOffset, other.data() + otherOffset, len);
+#endif
     return NO_ERROR;
 }
 
@@ -972,6 +1002,12 @@ status_t Parcel::hasBindersInRange(size_t offset, size_t len, bool* result) cons
     *result = false;
     if (const auto* kernelFields = maybeKernelFields()) {
 #ifdef BINDER_WITH_KERNEL_IPC
+#ifdef YASVARA_BINDER_RUST_CORE
+        *result = yasvara_binder_scan_objects_in_range(
+                mData, reinterpret_cast<const uint64_t*>(kernelFields->mObjects),
+                kernelFields->mObjectsSize, kernelFields->mObjectsSorted, offset, len,
+                sizeof(flat_binder_object), BINDER_TYPE_BINDER, BINDER_TYPE_HANDLE);
+#else
         for (size_t i = 0; i < kernelFields->mObjectsSize; i++) {
             size_t pos = kernelFields->mObjects[i];
             if (pos < offset) continue;
@@ -989,6 +1025,7 @@ status_t Parcel::hasBindersInRange(size_t offset, size_t len, bool* result) cons
                 break;
             }
         }
+#endif
 #else
         LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
         (void)kernelFields;
@@ -1013,6 +1050,12 @@ status_t Parcel::hasFileDescriptorsInRange(size_t offset, size_t len, bool* resu
     *result = false;
     if (const auto* kernelFields = maybeKernelFields()) {
 #ifdef BINDER_WITH_KERNEL_IPC
+#ifdef YASVARA_BINDER_RUST_CORE
+        *result = yasvara_binder_scan_objects_in_range(
+                mData, reinterpret_cast<const uint64_t*>(kernelFields->mObjects),
+                kernelFields->mObjectsSize, kernelFields->mObjectsSorted, offset, len,
+                sizeof(flat_binder_object), BINDER_TYPE_FD, BINDER_TYPE_FD);
+#else
         for (size_t i = 0; i < kernelFields->mObjectsSize; i++) {
             size_t pos = kernelFields->mObjects[i];
             if (pos < offset) continue;
@@ -1030,12 +1073,18 @@ status_t Parcel::hasFileDescriptorsInRange(size_t offset, size_t len, bool* resu
                 break;
             }
         }
+#endif
 #else
         LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
         (void)kernelFields;
         return INVALID_OPERATION;
 #endif // BINDER_WITH_KERNEL_IPC
     } else if (const auto* rpcFields = maybeRpcFields()) {
+#ifdef YASVARA_BINDER_RUST_CORE
+        *result = yasvara_binder_scan_rpc_fds_in_range(
+                mData, rpcFields->mObjectPositions.data(), rpcFields->mObjectPositions.size(),
+                offset, limit, static_cast<int32_t>(RpcFields::TYPE_NATIVE_FILE_DESCRIPTOR));
+#else
         for (uint32_t pos : rpcFields->mObjectPositions) {
             if (offset <= pos && pos < limit) {
                 const auto* type = reinterpret_cast<const RpcFields::ObjectType*>(mData + pos);
@@ -1045,6 +1094,7 @@ status_t Parcel::hasFileDescriptorsInRange(size_t offset, size_t len, bool* resu
                 }
             }
         }
+#endif
     }
     return NO_ERROR;
 }
@@ -1118,11 +1168,27 @@ status_t Parcel::writeInterfaceToken(const char16_t* str, size_t len) {
     if (auto* kernelFields = maybeKernelFields()) {
 #ifdef BINDER_WITH_KERNEL_IPC
         const IPCThreadState* threadState = IPCThreadState::self();
+#ifdef YASVARA_BINDER_RUST_CORE
+        const int32_t strictPolicy =
+                threadState->getStrictModePolicy() | IPCThreadState::STRICT_MODE_PENALTY_GATHER;
+        const int32_t workSource = threadState->shouldPropagateWorkSource()
+                ? threadState->getCallingWorkSourceUid()
+                : IPCThreadState::kUnsetWorkSource;
+        const size_t basePos = mDataPos;
+        void* hdrDst = writeInplace(3 * sizeof(int32_t));
+        if (hdrDst != nullptr) {
+            kernelFields->mRequestHeaderPresent = true;
+            kernelFields->mWorkSourceRequestHeaderPosition = basePos + sizeof(int32_t);
+            yasvara_binder_pack_interface_header(
+                    static_cast<uint8_t*>(hdrDst), strictPolicy, workSource, kHeader);
+        }
+#else
         writeInt32(threadState->getStrictModePolicy() | IPCThreadState::STRICT_MODE_PENALTY_GATHER);
         updateWorkSourceRequestHeaderPosition();
         writeInt32(threadState->shouldPropagateWorkSource() ? threadState->getCallingWorkSourceUid()
                                                             : IPCThreadState::kUnsetWorkSource);
         writeInt32(kHeader);
+#endif
 #else  // BINDER_WITH_KERNEL_IPC
         LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
         (void)kernelFields;
@@ -1230,8 +1296,16 @@ bool Parcel::enforceInterface(const char16_t* interface,
     // Interface descriptor.
     size_t parcel_interface_len;
     const char16_t* parcel_interface = readString16Inplace(&parcel_interface_len);
+#ifdef YASVARA_BINDER_RUST_CORE
+    const bool ifaceMatch = (len == parcel_interface_len) &&
+            (!len || yasvara_binder_utf16_equal(
+                    reinterpret_cast<const uint16_t*>(parcel_interface),
+                    reinterpret_cast<const uint16_t*>(interface), len));
+    if (ifaceMatch) {
+#else
     if (len == parcel_interface_len &&
             (!len || !memcmp(parcel_interface, interface, len * sizeof (char16_t)))) {
+#endif
         return true;
     } else {
         if (mServiceFuzzing) {
@@ -1323,7 +1397,12 @@ status_t Parcel::write(const void* data, size_t len)
 
     void* const d = writeInplace(len);
     if (d) {
+#ifdef YASVARA_BINDER_RUST_CORE
+        yasvara_binder_copy_bytes(static_cast<uint8_t*>(d),
+                                  static_cast<const uint8_t*>(data), len);
+#else
         memcpy(d, data, len);
+#endif
         return NO_ERROR;
     }
     return mError;
@@ -1383,9 +1462,13 @@ restart_write:
 }
 
 status_t Parcel::writeUtf8AsUtf16(std::string_view sv) {
-    const uint8_t* strData = (uint8_t*)sv.data();
+    const uint8_t* strData = reinterpret_cast<const uint8_t*>(sv.data());
     const size_t strLen = sv.size();
+#ifdef YASVARA_BINDER_RUST_CORE
+    const ssize_t utf16Len = yasvara_binder_utf8_to_utf16_len(strData, strLen);
+#else
     const ssize_t utf16Len = utf8_to_utf16_length(strData, strLen);
+#endif
     if (utf16Len < 0 || utf16Len > std::numeric_limits<int32_t>::max()) {
         return BAD_VALUE;
     }
@@ -1401,7 +1484,12 @@ status_t Parcel::writeUtf8AsUtf16(std::string_view sv) {
         return NO_MEMORY;
     }
 
+#ifdef YASVARA_BINDER_RUST_CORE
+    yasvara_binder_utf8_to_utf16(strData, strLen, reinterpret_cast<uint16_t*>(dst),
+                                 static_cast<size_t>(utf16Len) + 1);
+#else
     utf8_to_utf16(strData, strLen, (char16_t*)dst, (size_t) utf16Len + 1);
+#endif
 
     return NO_ERROR;
 }
@@ -1643,8 +1731,13 @@ status_t Parcel::writeString8(const char* str, size_t len)
     if (err == NO_ERROR) {
         uint8_t* data = (uint8_t*)writeInplace(len+sizeof(char));
         if (data) {
+#ifdef YASVARA_BINDER_RUST_CORE
+            yasvara_binder_write_string8_padded(
+                    data, reinterpret_cast<const uint8_t*>(str), len, len + sizeof(char));
+#else
             memcpy(data, str, len);
             *reinterpret_cast<char*>(data+len) = 0;
+#endif
             return NO_ERROR;
         }
         err = mError;
@@ -1664,11 +1757,16 @@ status_t Parcel::writeString16(const char16_t* str, size_t len)
     // NOTE: Keep this logic in sync with android_os_Parcel.cpp
     status_t err = writeInt32(len);
     if (err == NO_ERROR) {
-        len *= sizeof(char16_t);
-        uint8_t* data = (uint8_t*)writeInplace(len+sizeof(char16_t));
+        const size_t byteLen = len * sizeof(char16_t);
+        uint8_t* data = (uint8_t*)writeInplace(byteLen+sizeof(char16_t));
         if (data) {
-            memcpy(data, str, len);
-            *reinterpret_cast<char16_t*>(data+len) = 0;
+#ifdef YASVARA_BINDER_RUST_CORE
+            yasvara_binder_write_string16_padded(
+                    data, reinterpret_cast<const uint16_t*>(str), len, byteLen + sizeof(char16_t));
+#else
+            memcpy(data, str, byteLen);
+            *reinterpret_cast<char16_t*>(data+byteLen) = 0;
+#endif
             return NO_ERROR;
         }
         err = mError;
@@ -2068,6 +2166,25 @@ status_t Parcel::validateReadData(size_t upperBound) const
     }
 
 #ifdef BINDER_WITH_KERNEL_IPC
+#ifdef YASVARA_BINDER_RUST_CORE
+    size_t failedIdx = 0;
+    uint64_t failedOffset = 0;
+    const int32_t rc = yasvara_binder_validate_read_data(
+            reinterpret_cast<uint64_t*>(kernelFields->mObjects), kernelFields->mObjectsSize,
+            &kernelFields->mObjectsSorted, &kernelFields->mNextObjectHint,
+            mDataPos, upperBound, sizeof(flat_binder_object),
+            &failedIdx, &failedOffset);
+    if (rc != 0) {
+        if (!mServiceFuzzing) {
+            ALOGE("Attempt to read or write from protected data in Parcel %p. pos: "
+                  "%zu, nextObject: %zu, object offset: %llu, object size: %zu",
+                  this, mDataPos, failedIdx, static_cast<unsigned long long>(failedOffset),
+                  sizeof(flat_binder_object));
+        }
+        return PERMISSION_DENIED;
+    }
+    return NO_ERROR;
+#else
     // Don't allow non-object reads on object data
     if (kernelFields->mObjectsSorted || kernelFields->mObjectsSize <= 1) {
     data_sorted:
@@ -2125,6 +2242,7 @@ data_unsorted:
     kernelFields->mNextObjectHint = 0;
     kernelFields->mObjectsSorted = true;
     goto data_sorted;
+#endif
 #else  // BINDER_WITH_KERNEL_IPC
     (void)upperBound;
     return NO_ERROR;
@@ -2150,7 +2268,11 @@ status_t Parcel::read(void* outData, size_t len) const
                 return err;
             }
         }
+#ifdef YASVARA_BINDER_RUST_CORE
+        yasvara_binder_copy_bytes(static_cast<uint8_t*>(outData), mData + mDataPos, len);
+#else
         memcpy(outData, mData+mDataPos, len);
+#endif
         mDataPos += pad_size(len);
         ALOGV("read Setting data pos of %p to %zu", this, mDataPos);
         return NO_ERROR;
@@ -2192,6 +2314,17 @@ status_t Parcel::readOutVectorSizeWithCheck(size_t elmSize, int32_t* size) const
 
     LOG_ALWAYS_FATAL_IF(elmSize > INT32_MAX, "Cannot have element as big as %zu", elmSize);
 
+    // High limit of 1MB since something this big could never be returned. Could
+    // probably scope this down, but might impact very specific usecases.
+    constexpr int32_t kMaxAllocationSize = 1 * 1000 * 1000;
+#ifdef YASVARA_BINDER_RUST_CORE
+    if (!yasvara_binder_check_vector_alloc_size(elmSize, *size, kMaxAllocationSize)) {
+        ALOGE("%s: vector allocation check failed (elmSize: %zu, size: %d, max: %d)",
+              __FUNCTION__, elmSize, *size, kMaxAllocationSize);
+        return NO_MEMORY;
+    }
+    return OK;
+#else
     // approximation, can't know max element size (e.g. if it makes heap
     // allocations)
     static_assert(sizeof(int) == sizeof(int32_t), "Android is LP64");
@@ -2201,10 +2334,6 @@ status_t Parcel::readOutVectorSizeWithCheck(size_t elmSize, int32_t* size) const
         return NO_MEMORY;
     }
 
-    // High limit of 1MB since something this big could never be returned. Could
-    // probably scope this down, but might impact very specific usecases.
-    constexpr int32_t kMaxAllocationSize = 1 * 1000 * 1000;
-
     if (allocationSize >= kMaxAllocationSize) {
         ALOGE("%s: allocation size %d larger than max allowed %d", __FUNCTION__, allocationSize,
               kMaxAllocationSize);
@@ -2212,6 +2341,7 @@ status_t Parcel::readOutVectorSizeWithCheck(size_t elmSize, int32_t* size) const
     }
 
     return OK;
+#endif
 }
 
 template<class T>
@@ -2427,14 +2557,26 @@ status_t Parcel::readUtf8FromUtf16(std::string* str) const {
     }
 
     // Allow for closing '\0'
+#ifdef YASVARA_BINDER_RUST_CORE
+    ssize_t utf8Size = yasvara_binder_utf16_to_utf8_len(
+                               reinterpret_cast<const uint16_t*>(src), utf16Size) +
+            1;
+#else
     ssize_t utf8Size = utf16_to_utf8_length(src, utf16Size) + 1;
+#endif
     if (utf8Size < 1) {
         return BAD_VALUE;
     }
     // Note that while it is probably safe to assume string::resize keeps a
     // spare byte around for the trailing null, we still pass the size including the trailing null
     str->resize(utf8Size);
+#ifdef YASVARA_BINDER_RUST_CORE
+    yasvara_binder_utf16_to_utf8(reinterpret_cast<const uint16_t*>(src), utf16Size,
+                                 reinterpret_cast<uint8_t*>(&((*str)[0])),
+                                 static_cast<size_t>(utf8Size));
+#else
     utf16_to_utf8(src, utf16Size, &((*str)[0]), utf8Size);
+#endif
     str->resize(utf8Size - 1);
     return NO_ERROR;
 }
@@ -2445,11 +2587,19 @@ const char* Parcel::readCString() const
         const size_t avail = mDataSize-mDataPos;
         const char* str = reinterpret_cast<const char*>(mData+mDataPos);
         // is the string's trailing NUL within the parcel's valid bounds?
+#ifdef YASVARA_BINDER_RUST_CORE
+        const ssize_t nulPos = yasvara_binder_memchr_nul(
+                reinterpret_cast<const uint8_t*>(str), avail);
+        if (nulPos >= 0) {
+            return static_cast<const char*>(readInplace(static_cast<size_t>(nulPos) + 1));
+        }
+#else
         const char* eos = reinterpret_cast<const char*>(memchr(str, 0, avail));
         if (eos) {
             const size_t len = eos - str;
             return static_cast<const char*>(readInplace(len + 1));
         }
+#endif
     }
     return nullptr;
 }
@@ -3317,7 +3467,11 @@ void Parcel::freeDataNoInit()
             gParcelGlobalAllocSize -= mDataCapacity;
             gParcelGlobalAllocCount--;
             if (mDeallocZero) {
+#ifdef YASVARA_BINDER_RUST_CORE
+                yasvara_binder_zero_memory(mData, mDataSize);
+#else
                 zeroMemory(mData, mDataSize);
+#endif
             }
             free(mData);
         }
@@ -3342,6 +3496,15 @@ status_t Parcel::growData(size_t len)
         return BAD_VALUE;
     }
 
+#ifdef YASVARA_BINDER_RUST_CORE
+    const size_t newSize = yasvara_binder_calc_grow_capacity(mDataSize, len, 128);
+    if (newSize == 0) {
+        ALOGE("%s: cannot resize to grow data (len: %zu, mDataSize: %zu)", __FUNCTION__, len,
+              mDataSize);
+        return NO_MEMORY;
+    }
+    return continueWrite(newSize);
+#else
     if (len > SIZE_MAX - mDataSize) {
         ALOGE("%s: attempt to grow data past the max size (len: %zu mDataSize: %zu)", __FUNCTION__,
               len, mDataSize);
@@ -3361,6 +3524,7 @@ status_t Parcel::growData(size_t len)
     return (newSize <= mDataSize)
             ? (status_t) NO_MEMORY
             : continueWrite(std::max(newSize, (size_t) 128));
+#endif
 }
 
 static uint8_t* reallocZeroFree(uint8_t* data, size_t oldCapacity, size_t newCapacity, bool zero) {
@@ -3372,8 +3536,13 @@ static uint8_t* reallocZeroFree(uint8_t* data, size_t oldCapacity, size_t newCap
         return nullptr;
     }
 
+#ifdef YASVARA_BINDER_RUST_CORE
+    yasvara_binder_copy_bytes(newData, data, std::min(oldCapacity, newCapacity));
+    yasvara_binder_zero_memory(data, oldCapacity);
+#else
     memcpy(newData, data, std::min(oldCapacity, newCapacity));
     zeroMemory(data, oldCapacity);
+#endif
     free(data);
     return newData;
 }
@@ -3460,12 +3629,18 @@ status_t Parcel::continueWrite(size_t desired)
             if (kernelFields) {
 #ifdef BINDER_WITH_KERNEL_IPC
                 validateReadData(mDataSize); // hack to sort the objects
+#ifdef YASVARA_BINDER_RUST_CORE
+                objectsSize = yasvara_binder_trim_objects_size(
+                        reinterpret_cast<const uint64_t*>(kernelFields->mObjects),
+                        objectsSize, desired, sizeof(flat_binder_object));
+#else
                 while (objectsSize > 0) {
                     if (kernelFields->mObjects[objectsSize - 1] + sizeof(flat_binder_object) <=
                         desired)
                         break;
                     objectsSize--;
                 }
+#endif
 #endif // BINDER_WITH_KERNEL_IPC
             } else {
                 const size_t savedDataPos = mDataPos;
@@ -3521,7 +3696,11 @@ status_t Parcel::continueWrite(size_t desired)
         }
 
         if (mData) {
+#ifdef YASVARA_BINDER_RUST_CORE
+            yasvara_binder_copy_bytes(data, mData, mDataSize < desired ? mDataSize : desired);
+#else
             memcpy(data, mData, mDataSize < desired ? mDataSize : desired);
+#endif
         }
 #ifdef BINDER_WITH_KERNEL_IPC
         if (objects && kernelFields && kernelFields->mObjects) {

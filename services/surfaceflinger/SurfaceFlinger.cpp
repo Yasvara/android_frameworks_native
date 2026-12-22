@@ -3182,12 +3182,17 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
         mLayerHierarchyBuilder.update(mLayerLifecycleManager);
     }
 
-    // Keep a copy of the drawing state (that is going to be overwritten
-    // by commitTransactionsLocked) outside of mStateLock so that the side
-    // effects of the State assignment don't happen with mStateLock held,
+    // Keep a copy of the drawing display map (only when display transactions are present)
+    // outside of mStateLock so that destructor side effects don't happen with mStateLock held,
     // which can cause deadlocks.
-    State drawingState(mDrawingState);
+    ui::DisplayMap<wp<IBinder>, DisplayDeviceState> prevDrawingDisplays;
+    const bool hasDisplayTxn = (getTransactionFlags() & eDisplayTransactionNeeded) != 0 ||
+            std::any_of(update.transactions.begin(), update.transactions.end(),
+                        [](const QueuedTransactionState& tx) { return !tx.displays.empty(); });
     Mutex::Autolock lock(mStateLock);
+    if (hasDisplayTxn) {
+        prevDrawingDisplays = mDrawingState.displays;
+    }
     bool mustComposite = false;
     mustComposite |= applyAndCommitDisplayTransactionStatesLocked(update.transactions);
 
@@ -3216,7 +3221,7 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
 
     if (mLayerTracing.isProtoVmTracingActive() &&
         mLayerTracing.isActiveTracingFlagSet(LayerTracing::Flag::TRACE_EXTRA)) {
-        args.offscreenRoot = mLayerHierarchyBuilder.getOffscreenHierarchy();
+        args.offscreenRoot = &mLayerHierarchyBuilder.getOffscreenHierarchy();
     }
 
     if (FlagManager::getInstance().frontend_caching_v0()) {
@@ -3242,32 +3247,36 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
         constexpr size_t kMaxFastFlipLayers = 32;
         YasTopologyLayerPod pods[kMaxFastFlipLayers];
         size_t podCount = 0;
-        bool overflowed = false;
-        mLayerSnapshotBuilder.forEachVisibleSnapshot([&](const frontend::LayerSnapshot& snap) {
-            if (podCount >= kMaxFastFlipLayers) {
-                overflowed = true;
-                return;
-            }
-            YasTopologyLayerPod& p = pods[podCount++];
-            const int bgBlur = snap.backgroundBlurRadius.get();
-            p.layer_id = snap.sequence.get();
-            p.parent_id = static_cast<int32_t>(snap.uniqueSequence);
-            p.z_order = static_cast<int32_t>(snap.globalZ);
-            p.flags = (snap.isVisible ? 1u : 0u) | (snap.contentOpaque.get() ? 2u : 0u) |
-                    (snap.isSecure ? 4u : 0u) | ((bgBlur > 0 || !snap.blurRegions.empty()) ? 8u : 0u);
-            p.bounds_l = snap.transformedBoundsWithoutTransparentRegion.left;
-            p.bounds_t = snap.transformedBoundsWithoutTransparentRegion.top;
-            p.bounds_r = snap.transformedBoundsWithoutTransparentRegion.right;
-            p.bounds_b = snap.transformedBoundsWithoutTransparentRegion.bottom;
-            p.alpha = snap.alpha;
-            p.blur_radius = static_cast<uint32_t>(bgBlur > 0 ? bgBlur : 0);
-        });
-        const bool hasStructural = overflowed || !mLayerSnapshotBuilder.lastUpdateWasFastPath() ||
+        bool hasStructural = !mLayerSnapshotBuilder.lastUpdateWasFastPath() ||
                 mLayerSnapshotBuilder.hasAutoRefreshSnapshots() || mFrontEndDisplayInfosChanged ||
                 mForceFullDamage || !update.newLayers.empty() || !update.destroyedHandles.empty() ||
                 !mLayerLifecycleManager.getDestroyedLayers().empty() ||
                 mLayerLifecycleManager.getGlobalChanges().any(
                         ~(Changes::Content | Changes::Buffer));
+        if (!hasStructural) {
+            bool overflowed = false;
+            mLayerSnapshotBuilder.forEachVisibleSnapshot([&](const frontend::LayerSnapshot& snap) {
+                if (podCount >= kMaxFastFlipLayers) {
+                    overflowed = true;
+                    return;
+                }
+                YasTopologyLayerPod& p = pods[podCount++];
+                const int bgBlur = snap.backgroundBlurRadius.get();
+                p.layer_id = snap.sequence.get();
+                p.parent_id = static_cast<int32_t>(snap.uniqueSequence);
+                p.z_order = static_cast<int32_t>(snap.globalZ);
+                p.flags = (snap.isVisible ? 1u : 0u) | (snap.contentOpaque.get() ? 2u : 0u) |
+                        (snap.isSecure ? 4u : 0u) |
+                        ((bgBlur > 0 || !snap.blurRegions.empty()) ? 8u : 0u);
+                p.bounds_l = snap.transformedBoundsWithoutTransparentRegion.left;
+                p.bounds_t = snap.transformedBoundsWithoutTransparentRegion.top;
+                p.bounds_r = snap.transformedBoundsWithoutTransparentRegion.right;
+                p.bounds_b = snap.transformedBoundsWithoutTransparentRegion.bottom;
+                p.alpha = snap.alpha;
+                p.blur_radius = static_cast<uint32_t>(bgBlur > 0 ? bgBlur : 0);
+            });
+            hasStructural = overflowed;
+        }
         YasFastFlipDecision decision{};
         yasvara_fastflip_eval(&mYasFastFlipState, pods, podCount, hasStructural ? 1u : 0u,
                               &decision);
@@ -3913,9 +3922,13 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
         prepareLayersForComposition(*optionalOffloadedRefreshArgs, kCursorOnly, offloadedLayers);
     }
 
-    std::unordered_set<uint32_t> mainThreadLayerStacks;
+    ftl::SmallVector<uint32_t, 8> mainThreadLayerStacks;
     for (auto& output : refreshArgs.outputs) {
-        mainThreadLayerStacks.insert(output->getState().layerFilter.layerStack.id);
+        const uint32_t stackId = output->getState().layerFilter.layerStack.id;
+        if (std::find(mainThreadLayerStacks.begin(), mainThreadLayerStacks.end(), stackId) ==
+            mainThreadLayerStacks.end()) {
+            mainThreadLayerStacks.push_back(stackId);
+        }
     }
 
     refreshArgs.layersWithQueuedFrames.reserve(mLayersWithQueuedFrames.size());
@@ -3930,8 +3943,9 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
             if (!optionalOffloadedRefreshArgs ||
                 (layerFE->mSnapshot != nullptr &&
                  layerFE->mSnapshot->outputFilter.get().layerStack != ui::UNASSIGNED_LAYER_STACK &&
-                 mainThreadLayerStacks.count(
-                         layerFE->mSnapshot->outputFilter.get().layerStack.id))) {
+                 std::find(mainThreadLayerStacks.begin(), mainThreadLayerStacks.end(),
+                           layerFE->mSnapshot->outputFilter.get().layerStack.id) !=
+                         mainThreadLayerStacks.end())) {
                 refreshArgs.layersWithQueuedFrames.push_back(layerFE);
             } else {
                 optionalOffloadedRefreshArgs->layersWithQueuedFrames.push_back(layerFE);
@@ -10759,20 +10773,18 @@ SurfaceFlinger::getLayerSnapshotsForScreenshots(const SnapshotRequestArgs& args)
 
         if (mLayerTracing.isProtoVmTracingActive() &&
             mLayerTracing.isActiveTracingFlagSet(LayerTracing::Flag::TRACE_EXTRA)) {
-            defaultArgs.offscreenRoot = mLayerHierarchyBuilder.getOffscreenHierarchy();
+            defaultArgs.offscreenRoot = &mLayerHierarchyBuilder.getOffscreenHierarchy();
         }
 
-        frontend::LayerSnapshotBuilder::Args builderArgs = defaultArgs;
-        builderArgs.excludeLayerIds = args.excludeLayerIds;
-        builderArgs.exclusionMask = args.exclusionMask;
-
+        std::optional<frontend::LayerHierarchy> partialRoot;
+        std::optional<frontend::LayerSnapshot> customRootSnapshot;
         if (args.rootLayerId) {
-            builderArgs.root = mLayerHierarchyBuilder.getPartialHierarchy(args.rootLayerId.value(),
-                                                                          args.childrenOnly);
-            if (builderArgs.root.hasLayerCycle()) {
+            partialRoot = mLayerHierarchyBuilder.getPartialHierarchy(args.rootLayerId.value(),
+                                                                     args.childrenOnly);
+            if (partialRoot->hasLayerCycle()) {
                 return base::unexpected(BAD_VALUE);
             }
-            builderArgs.parentCrop = args.parentCrop;
+            customRootSnapshot = frontend::LayerSnapshotBuilder::getRootSnapshot();
             // The layer may not exist if it was just created and a screenshot was requested
             // immediately after. In this case, the hierarchy will be empty so we will not render
             // any layers.
@@ -10784,11 +10796,33 @@ SurfaceFlinger::getLayerSnapshotsForScreenshots(const SnapshotRequestArgs& args)
                     // Cycle found in parent layers
                     return base::unexpected<status_t>(isLayerSecureResult.error());
                 }
-                builderArgs.rootSnapshot.isSecure = isLayerSecureResult.value();
+                customRootSnapshot->isSecure = isLayerSecureResult.value();
             } else {
-                builderArgs.rootSnapshot.isSecure = false;
+                customRootSnapshot->isSecure = false;
             }
         }
+
+        frontend::LayerSnapshotBuilder::Args builderArgs{
+                .root = partialRoot ? *partialRoot : defaultArgs.root,
+                .offscreenRoot = defaultArgs.offscreenRoot,
+                .layerLifecycleManager = defaultArgs.layerLifecycleManager,
+                .forceUpdate = defaultArgs.forceUpdate,
+                .includeMetadata = defaultArgs.includeMetadata,
+                .displays = defaultArgs.displays,
+                .displayChanges = defaultArgs.displayChanges,
+                .globalShadowSettings = defaultArgs.globalShadowSettings,
+                .forceFullDamage = defaultArgs.forceFullDamage,
+                .parentCrop = args.rootLayerId ? args.parentCrop : defaultArgs.parentCrop,
+                .excludeLayerIds = &args.excludeLayerIds,
+                .supportedLayerGenericMetadata = defaultArgs.supportedLayerGenericMetadata,
+                .genericLayerMetadataKeyMap = defaultArgs.genericLayerMetadataKeyMap,
+                .skipRoundCornersWhenProtected = defaultArgs.skipRoundCornersWhenProtected,
+                .rootSnapshot = customRootSnapshot ? &(*customRootSnapshot) : nullptr,
+                .mergeableHierarchyManager = defaultArgs.mergeableHierarchyManager,
+                .ooprServer = defaultArgs.ooprServer,
+                .exclusionMask = args.exclusionMask,
+                .shaderRegistry = defaultArgs.shaderRegistry,
+                .isProtoVmTracingActive = defaultArgs.isProtoVmTracingActive};
         mLayerSnapshotBuilder.update(builderArgs);
         layers = snapshotLambda(args);
 

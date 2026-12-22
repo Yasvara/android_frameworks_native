@@ -15,51 +15,27 @@
  */
 
 #include <ui/GraphicBuffer.h>
-#include <utils/LruCache.h>
 
-#include <algorithm>
 #include <cstdint>
 
 #include "HwcSlotTracker.h"
 
 namespace android {
 
-HwcSlotTracker::HwcSlotTracker(uint32_t maxCapacity) : mCache(maxCapacity) {
-    mCache.setOnEntryRemovedListener(this);
-    mOpenSlots.reserve(maxCapacity);
-    for (uint32_t i = 0; i < maxCapacity; ++i) {
-        mOpenSlots.push_back(i);
-    }
-    std::reverse(mOpenSlots.begin(), mOpenSlots.end());
+HwcSlotTracker::HwcSlotTracker(uint32_t maxCapacity)
+      : mSlotCache(sf_rs_hwc_slot_cache_new(maxCapacity)) {}
+
+HwcSlotTracker::~HwcSlotTracker() {
+    sf_rs_hwc_slot_cache_free(mSlotCache);
 }
 
-HwcSlotTracker::~HwcSlotTracker() = default;
-
 HwcSlotTracker::Slot HwcSlotTracker::getSlot(const sp<GraphicBuffer>& buffer) {
-    uint64_t bufferId = buffer->getId();
-
-    if (mCache.contains(bufferId)) {
-        return {false, mCache.get(bufferId)};
-    }
-
-    if (mOpenSlots.empty()) {
-        mCache.removeOldest();
-    }
-
-    uint32_t slot = mOpenSlots.back();
-    mOpenSlots.pop_back();
-    mCache.put(bufferId, slot);
-    return {true, slot};
+    const SfHwcSlotResult res = sf_rs_hwc_slot_cache_get_or_insert(mSlotCache, buffer->getId());
+    return {res.requires_refresh, res.slot};
 }
 
 void HwcSlotTracker::remove(const sp<GraphicBuffer>& buffer) {
-    uint64_t bufferId = buffer->getId();
-    mCache.remove(bufferId);
-}
-
-void HwcSlotTracker::operator()(uint64_t&, uint32_t& value) {
-    // Since the slot is not being cached any longer, make it available for use.
-    mOpenSlots.push_back(value);
+    sf_rs_hwc_slot_cache_remove(mSlotCache, buffer->getId());
 }
 
 } // namespace android

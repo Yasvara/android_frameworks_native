@@ -33,6 +33,7 @@
 #include <android-base/logging.h>
 #include <android-base/stringprintf.h>
 #include <android/input.h>
+#include <inputflinger_hotpath_rs.h>
 #include <com_android_input_flags.h>
 #include <ftl/enum.h>
 #include <input/Input.h>
@@ -2382,161 +2383,40 @@ void TouchInputMapper::assignPointerIds(const RawState& last, RawState& current)
         return;
     }
 
-    // General case.
-    // We build a heap of squared euclidean distances between current and last pointers
-    // associated with the current and last pointer indices.  Then, we find the best
-    // match (by distance) for each current pointer.
-    // The pointers must have the same tool type but it is possible for them to
-    // transition from hovering to touching or vice-versa while retaining the same id.
-    struct PointerDistanceHeapElement {
-        uint32_t currentPointerIndex : 8 {};
-        uint32_t lastPointerIndex : 8 {};
-        uint64_t distanceSq : 48 {};
-    };
-    PointerDistanceHeapElement heap[MAX_POINTERS * MAX_POINTERS];
+    // General case: NEON128 squared-distance matrix + min-heap matching in Rust.
+    int32_t curX[MAX_POINTERS];
+    int32_t curY[MAX_POINTERS];
+    int32_t curTool[MAX_POINTERS];
+    int32_t lastX[MAX_POINTERS];
+    int32_t lastY[MAX_POINTERS];
+    int32_t lastTool[MAX_POINTERS];
+    uint32_t lastId[MAX_POINTERS];
+    uint32_t assignedIds[MAX_POINTERS];
 
-    uint32_t heapSize = 0;
-    for (uint32_t currentPointerIndex = 0; currentPointerIndex < currentPointerCount;
-         currentPointerIndex++) {
-        for (uint32_t lastPointerIndex = 0; lastPointerIndex < lastPointerCount;
-             lastPointerIndex++) {
-            const RawPointerData::Pointer& currentPointer =
-                    current.rawPointerData.pointers[currentPointerIndex];
-            const RawPointerData::Pointer& lastPointer =
-                    last.rawPointerData.pointers[lastPointerIndex];
-            if (currentPointer.toolType == lastPointer.toolType) {
-                int64_t deltaX = currentPointer.x - lastPointer.x;
-                int64_t deltaY = currentPointer.y - lastPointer.y;
-
-                uint64_t distanceSq = uint64_t(deltaX * deltaX + deltaY * deltaY);
-
-                // Insert new element into the heap (sift up).
-                heap[heapSize].currentPointerIndex = currentPointerIndex;
-                heap[heapSize].lastPointerIndex = lastPointerIndex;
-                heap[heapSize].distanceSq = distanceSq;
-                heapSize += 1;
-            }
-        }
+    for (uint32_t i = 0; i < currentPointerCount; i++) {
+        const RawPointerData::Pointer& p = current.rawPointerData.pointers[i];
+        curX[i] = p.x;
+        curY[i] = p.y;
+        curTool[i] = static_cast<int32_t>(p.toolType);
+    }
+    for (uint32_t i = 0; i < lastPointerCount; i++) {
+        const RawPointerData::Pointer& p = last.rawPointerData.pointers[i];
+        lastX[i] = p.x;
+        lastY[i] = p.y;
+        lastTool[i] = static_cast<int32_t>(p.toolType);
+        lastId[i] = p.id;
     }
 
-    // Heapify
-    for (uint32_t startIndex = heapSize / 2; startIndex != 0;) {
-        startIndex -= 1;
-        for (uint32_t parentIndex = startIndex;;) {
-            uint32_t childIndex = parentIndex * 2 + 1;
-            if (childIndex >= heapSize) {
-                break;
-            }
+    inputflinger_rs_assign_pointer_ids_neon(curX, curY, curTool, currentPointerCount, lastX, lastY,
+                                            lastTool, lastId, lastPointerCount, assignedIds);
 
-            if (childIndex + 1 < heapSize &&
-                heap[childIndex + 1].distanceSq < heap[childIndex].distanceSq) {
-                childIndex += 1;
-            }
-
-            if (heap[parentIndex].distanceSq <= heap[childIndex].distanceSq) {
-                break;
-            }
-
-            std::swap(heap[parentIndex], heap[childIndex]);
-            parentIndex = childIndex;
-        }
-    }
-
-    if (DEBUG_POINTER_ASSIGNMENT) {
-        ALOGD("assignPointerIds - initial distance min-heap: size=%d", heapSize);
-        for (size_t i = 0; i < heapSize; i++) {
-            ALOGD("  heap[%zu]: cur=%" PRIu32 ", last=%" PRIu32 ", distance=%" PRIu64, i,
-                  heap[i].currentPointerIndex, heap[i].lastPointerIndex, heap[i].distanceSq);
-        }
-    }
-
-    // Pull matches out by increasing order of distance.
-    // To avoid reassigning pointers that have already been matched, the loop keeps track
-    // of which last and current pointers have been matched using the matchedXXXBits variables.
-    // It also tracks the used pointer id bits.
-    BitSet32 matchedLastBits(0);
-    BitSet32 matchedCurrentBits(0);
-    BitSet32 usedIdBits(0);
-    bool first = true;
-    for (uint32_t i = min(currentPointerCount, lastPointerCount); heapSize > 0 && i > 0; i--) {
-        while (heapSize > 0) {
-            if (first) {
-                // The first time through the loop, we just consume the root element of
-                // the heap (the one with smallest distance).
-                first = false;
-            } else {
-                // Previous iterations consumed the root element of the heap.
-                // Pop root element off of the heap (sift down).
-                heap[0] = heap[heapSize];
-                for (uint32_t parentIndex = 0;;) {
-                    uint32_t childIndex = parentIndex * 2 + 1;
-                    if (childIndex >= heapSize) {
-                        break;
-                    }
-
-                    if (childIndex + 1 < heapSize &&
-                        heap[childIndex + 1].distanceSq < heap[childIndex].distanceSq) {
-                        childIndex += 1;
-                    }
-
-                    if (heap[parentIndex].distanceSq <= heap[childIndex].distanceSq) {
-                        break;
-                    }
-
-                    std::swap(heap[parentIndex], heap[childIndex]);
-                    parentIndex = childIndex;
-                }
-
-                if (DEBUG_POINTER_ASSIGNMENT) {
-                    ALOGD("assignPointerIds - reduced distance min-heap: size=%d", heapSize);
-                    for (size_t j = 0; j < heapSize; j++) {
-                        ALOGD("  heap[%zu]: cur=%" PRIu32 ", last=%" PRIu32 ", distance=%" PRIu64,
-                              j, heap[j].currentPointerIndex, heap[j].lastPointerIndex,
-                              heap[j].distanceSq);
-                    }
-                }
-            }
-
-            heapSize -= 1;
-
-            uint32_t currentPointerIndex = heap[0].currentPointerIndex;
-            if (matchedCurrentBits.hasBit(currentPointerIndex)) continue; // already matched
-
-            uint32_t lastPointerIndex = heap[0].lastPointerIndex;
-            if (matchedLastBits.hasBit(lastPointerIndex)) continue; // already matched
-
-            matchedCurrentBits.markBit(currentPointerIndex);
-            matchedLastBits.markBit(lastPointerIndex);
-
-            uint32_t id = last.rawPointerData.pointers[lastPointerIndex].id;
-            current.rawPointerData.pointers[currentPointerIndex].id = id;
-            current.rawPointerData.idToIndex[id] = currentPointerIndex;
-            current.rawPointerData.markIdBit(id,
-                                             current.rawPointerData.isHovering(
-                                                     currentPointerIndex));
-            usedIdBits.markBit(id);
-
-            ALOGD_IF(DEBUG_POINTER_ASSIGNMENT,
-                     "assignPointerIds - matched: cur=%" PRIu32 ", last=%" PRIu32 ", id=%" PRIu32
-                     ", distanceSq=%" PRIu64,
-                     lastPointerIndex, currentPointerIndex, id, heap[0].distanceSq);
-            break;
-        }
-    }
-
-    // Assign fresh ids to pointers that were not matched in the process.
-    for (uint32_t i = currentPointerCount - matchedCurrentBits.count(); i != 0; i--) {
-        uint32_t currentPointerIndex = matchedCurrentBits.markFirstUnmarkedBit();
-        uint32_t id = usedIdBits.markFirstUnmarkedBit();
-
-        current.rawPointerData.pointers[currentPointerIndex].id = id;
-        current.rawPointerData.idToIndex[id] = currentPointerIndex;
-        current.rawPointerData.markIdBit(id,
-                                         current.rawPointerData.isHovering(currentPointerIndex));
-
-        ALOGD_IF(DEBUG_POINTER_ASSIGNMENT,
-                 "assignPointerIds - assigned: cur=%" PRIu32 ", id=%" PRIu32, currentPointerIndex,
-                 id);
+    for (uint32_t i = 0; i < currentPointerCount; i++) {
+        const uint32_t id = assignedIds[i];
+        current.rawPointerData.pointers[i].id = id;
+        current.rawPointerData.idToIndex[id] = i;
+        current.rawPointerData.markIdBit(id, current.rawPointerData.isHovering(i));
+        ALOGD_IF(DEBUG_POINTER_ASSIGNMENT, "assignPointerIds - assigned: cur=%" PRIu32 ", id=%" PRIu32,
+                 i, id);
     }
 }
 

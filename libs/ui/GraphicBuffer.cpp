@@ -18,6 +18,9 @@
 #define ATRACE_TAG ATRACE_TAG_GRAPHICS
 
 #include <ui/GraphicBuffer.h>
+#ifdef YASVARA_UI_RUST_CORE
+#include <yasvara_ui_core.h>
+#endif
 
 #include <cutils/atomic.h>
 
@@ -492,8 +495,13 @@ status_t GraphicBuffer::flatten(void*& buffer, size_t& size, int*& fds, size_t& 
         buf[10] = int32_t(mTransportNumFds);
         buf[11] = int32_t(mTransportNumInts);
         memcpy(fds, handle->data, static_cast<size_t>(mTransportNumFds) * sizeof(int));
+#ifdef YASVARA_UI_RUST_CORE
+        yasvara_ui_gb_copy_handle_ints_neon(handle->data + handle->numFds, buf + 13,
+                                            static_cast<size_t>(mTransportNumInts));
+#else
         memcpy(buf + 13, handle->data + handle->numFds,
                static_cast<size_t>(mTransportNumInts) * sizeof(int));
+#endif
     }
 
     buffer = static_cast<void*>(static_cast<uint8_t*>(buffer) + sizeNeeded);
@@ -583,7 +591,11 @@ status_t GraphicBuffer::unflatten(void const*& buffer, size_t& size, int const*&
             return NO_MEMORY;
         }
         memcpy(h->data, fds, numFds * sizeof(int));
+#ifdef YASVARA_UI_RUST_CORE
+        yasvara_ui_gb_copy_handle_ints_neon(buf + flattenWordCount, h->data + numFds, numInts);
+#else
         memcpy(h->data + numFds, buf + flattenWordCount, numInts * sizeof(int));
+#endif
         handle = h;
     } else {
         width = height = stride = format = usage_deprecated = 0;

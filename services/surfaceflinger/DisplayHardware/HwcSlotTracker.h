@@ -17,57 +17,37 @@
 #pragma once
 
 #include <gui/BufferQueue.h>
+#include <surfaceflinger_rs.h>
 #include <ui/GraphicBuffer.h>
-#include <utils/LruCache.h>
 
 #include <cstdint>
-#include <set>
 
 namespace android {
 
 /**
  * Maps GraphicBuffer ids to HWC slots.
- *
- * Note: the maxCapacity is set to BufferQueue::NUM_BUFFER_SLOTS by default. This is the same as the
- * value used in HWC, but should be updated if this value becomes dynamic. It must be the same as
- * the value set on HWC by setClientTargetSlotCount.
+ * Backed by a flat Rust + NEON128 `SfHwcSlotCache` (replaces LruCache + OnEntryRemoved).
  *
  * Not threadsafe.
  */
-class HwcSlotTracker : public OnEntryRemoved<uint64_t, uint32_t> {
+class HwcSlotTracker {
 public:
-    explicit HwcSlotTracker(uint32_t maxCapeacity = BufferQueue::NUM_BUFFER_SLOTS);
+    explicit HwcSlotTracker(uint32_t maxCapacity = BufferQueue::NUM_BUFFER_SLOTS);
     virtual ~HwcSlotTracker();
 
+    HwcSlotTracker(const HwcSlotTracker&) = delete;
+    HwcSlotTracker& operator=(const HwcSlotTracker&) = delete;
+
     struct Slot {
-        // If true, the full GraphicBuffer must be sent to HWC. This is the case for a buffer that
-        // is not currently tracked, or is reusing a slot that previously held a different buffer.
         bool requiresRefresh;
-        // The HWC slot assigned to the GraphicBuffer.
         uint32_t slot;
     };
 
-    /**
-     * Gets an HWC slot for a given GraphicBuffer.
-     *
-     * This function manages an LRU cache mapping buffers to HWC slots. If a buffer is already
-     * tracked, its existing slot is returned and `requiresRefresh` is false. If the buffer is not
-     * tracked, a new or recycled slot is assigned and `requiresRefresh` is true. If the cache is
-     * full, the least recently used buffer is evicted to make room.
-     */
     Slot getSlot(const sp<GraphicBuffer>& buffer);
-
-    /**
-     * Removes a buffer from the tracker.
-     */
     void remove(const sp<GraphicBuffer>& buffer);
 
 private:
-    virtual void operator()(uint64_t& key, uint32_t& value) override;
-
-    // This is used as a stack of available slots.
-    std::vector<uint32_t> mOpenSlots;
-    LruCache</*bufferId*/ uint64_t, /*slotId*/ uint32_t> mCache;
+    SfHwcSlotCache* mSlotCache = nullptr;
 };
 
 } // namespace android

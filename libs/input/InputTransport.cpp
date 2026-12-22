@@ -92,11 +92,9 @@ android::base::unique_fd dupChannelFd(int fd) {
     return newFd;
 }
 
-// Socket buffer size.  The default is typically about 128KB, which is much larger than
-// we really need.  So we make it smaller.  It just needs to be big enough to hold
-// a few dozen large multi-finger motion events in the case where an application gets
-// behind processing touches.
-constexpr size_t SOCKET_BUFFER_SIZE = 32 * 1024;
+// Socket buffer size. Expanded to 256 KB so ultra-high-rate THP touch bursts
+// (up to 16 KHz, ~128 MOVE messages per 120 Hz VSYNC) never stall on WOULD_BLOCK.
+constexpr size_t SOCKET_BUFFER_SIZE = 256 * 1024;
 
 /**
  * Crash if the events that are getting sent to the InputPublisher are inconsistent.

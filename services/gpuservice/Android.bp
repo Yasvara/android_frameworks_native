@@ -104,19 +104,35 @@ filegroup {
     srcs: ["main_gpuservice.cpp"],
 }
 
-cc_binary {
-    name: "gpuservice",
-    defaults: [
-        "libgpuservice_binary",
-        "libgpuservice_production_defaults",
+rust_library_rlib {
+    name: "libgpuservice_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "gpuservice_rs",
+    edition: "2021",
+    srcs: ["rust/src/lib.rs"],
+    rustlibs: [
+        "android.os.permissions_aidl-rust",
+        "libbinder_rs",
+        "liblibc",
+        "libyasvara_hw",
     ],
+    features: [
+        "yasvara_hw",
+    ],
+}
+
+rust_binary {
+    name: "gpuservice",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "gpuservice",
+    edition: "2021",
+    srcs: ["rust/src/main.rs"],
     init_rc: ["gpuservice.rc"],
     required: [
         "bpfloader",
         "gpuMem.bpf",
     ],
-    srcs: [":gpuservice_binary_sources"],
-    static_libs: [
-        "libgpuservice",
+    rustlibs: [
+        "libgpuservice_rs",
     ],
 }

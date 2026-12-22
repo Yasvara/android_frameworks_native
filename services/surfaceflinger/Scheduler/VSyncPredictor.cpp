@@ -35,6 +35,7 @@
 #include <ftl/concat.h>
 #include <ftl/small_set.h>
 #include <ftl/small_vector.h>
+#include <surfaceflinger_rs.h>
 #include <utils/Log.h>
 
 #include "RefreshRateSelector.h"
@@ -315,68 +316,20 @@ bool VSyncPredictor::updateRegressionModel(nsecs_t timestamp) {
     //
     // intercept = mean(Y) - slope * mean(X)
     //
-    ftl::SmallVector<nsecs_t, 32> vsyncTS;
-    ftl::SmallVector<nsecs_t, 32> ordinals;
-
-    // Normalizing to the oldest timestamp cuts down on error in calculating the intercept.
     auto it = mRateMap.find(idealPeriod());
+    const SfVsyncRegressionResult reg = sf_rs_vsync_linear_regression(
+            mTimestamps.data(), mTimestamps.size(), timestamp, oldestTs, idealPeriod(),
+            kPredictorThreshold.ns(), static_cast<uint64_t>(kOutlierTolerancePercent));
 
-    // The mean of the ordinals must be precise for the intercept calculation, so scale them up for
-    // fixed-point arithmetic.
-    constexpr int64_t kScalingFactor = 1000;
-
-    nsecs_t meanTS = 0;
-    nsecs_t meanOrdinal = 0;
-    for (size_t i = 0; i < mTimestamps.size(); i++) {
-        // Timestamp outside the threshold are not used for the calculation as the older
-        // timestamps accumulate drifts and causes the anticipatedPeriod and intercept to
-        // reflect that drift which no longer aligns with the current system state.
-        if (!isVsyncWithinThreshold(timestamp, mTimestamps[i])) continue;
-        const auto ts = mTimestamps[i] - oldestTs;
-        vsyncTS.push_back(ts);
-        meanTS += ts;
-
-        const auto ordinal = idealPeriod() == 0
-                ? 0
-                : (ts + idealPeriod() / 2) / idealPeriod() * kScalingFactor;
-        ordinals.push_back(ordinal);
-        meanOrdinal += ordinal;
-    }
-    LOG_FATAL_IF(vsyncTS.size() != numSamples,
-                 "samples size does not match with the number of vsyncs in window for prediction");
-
-    meanTS /= numSamples;
-    meanOrdinal /= numSamples;
-
-    for (size_t i = 0; i < numSamples; i++) {
-        vsyncTS[i] -= meanTS;
-        ordinals[i] -= meanOrdinal;
-    }
-
-    nsecs_t top = 0;
-    nsecs_t bottom = 0;
-    for (size_t i = 0; i < numSamples; i++) {
-        top += vsyncTS[i] * ordinals[i];
-        bottom += ordinals[i] * ordinals[i];
-    }
-
-    if (CC_UNLIKELY(bottom == 0)) {
+    if (CC_UNLIKELY(reg.status != 0)) {
         mActiveModel = {idealPeriod(), 0};
         it->second = mActiveModel;
         clearTimestamps(/* clearTimelines */ true);
         return false;
     }
 
-    nsecs_t const anticipatedPeriod = top * kScalingFactor / bottom;
-    nsecs_t const intercept = meanTS - (anticipatedPeriod * meanOrdinal / kScalingFactor);
-
-    auto const percent = std::abs(anticipatedPeriod - idealPeriod()) * kMaxPercent / idealPeriod();
-    if (percent >= kOutlierTolerancePercent) {
-        mActiveModel = {idealPeriod(), 0};
-        it->second = mActiveModel;
-        clearTimestamps(/* clearTimelines */ true);
-        return false;
-    }
+    nsecs_t const anticipatedPeriod = reg.slope;
+    nsecs_t const intercept = reg.intercept;
 
     traceInt64("VSP-period", anticipatedPeriod);
     traceInt64("VSP-intercept", intercept);
@@ -568,11 +521,18 @@ bool VSyncPredictor::isVSyncInPhase(nsecs_t timePoint, Fps frameRate) {
     });
 }
 
-static std::unordered_map<uid_t, Fps> toFrameRateOverrideMap(
+static ftl::SmallVector<std::pair<uid_t, Fps>, 8> toFrameRateOverrideMap(
         const std::vector<FrameRateOverride>& overrides) {
-    std::unordered_map<uid_t, Fps> map;
+    ftl::SmallVector<std::pair<uid_t, Fps>, 8> map;
     for (const auto& frOverride : overrides) {
-        map.emplace(frOverride.uid, Fps::fromValue(frOverride.frameRateHz));
+        map.emplace_back(frOverride.uid, Fps::fromValue(frOverride.frameRateHz));
+    }
+    std::stable_sort(map.begin(), map.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    auto newEnd = std::unique(map.begin(), map.end(),
+                              [](const auto& a, const auto& b) { return a.first == b.first; });
+    while (map.end() != newEnd) {
+        map.pop_back();
     }
     return map;
 }
@@ -597,7 +557,7 @@ void VSyncPredictor::setRenderRate(Fps renderRate, bool applyImmediately,
 
     auto overrideMap = FlagManager::getInstance().bugfix_vsync_predictor_phase_mismatch()
             ? toFrameRateOverrideMap(frameRateOverrides)
-            : std::unordered_map<uid_t, Fps>{};
+            : VsyncTimeline::FrameRateOverrideMap{};
 
     if (applyImmediately) {
         SFTRACE_FORMAT_INSTANT("applyImmediately");
@@ -638,8 +598,9 @@ void VSyncPredictor::setFrameRateOverrides(std::vector<FrameRateOverride> frameR
 }
 
 bool VSyncPredictor::VsyncTimeline::isVsyncValid(Model model, nsecs_t vsync, uid_t uid) {
-    const auto it = mFrameRateOverrides.find(uid);
-    if (it == mFrameRateOverrides.end()) {
+    const auto it = std::lower_bound(mFrameRateOverrides.begin(), mFrameRateOverrides.end(), uid,
+                                     [](const auto& entry, uid_t key) { return entry.first < key; });
+    if (it == mFrameRateOverrides.end() || it->first != uid) {
         return true;
     }
     if (CC_UNLIKELY(SFTRACE_ENABLED())) {
@@ -681,7 +642,7 @@ void VSyncPredictor::setDisplayModePtr(ftl::NonNull<DisplayModePtr> modePtr) {
         mActiveModel = it->second;
     }
 
-    std::unordered_map<uid_t, Fps> frameRateOverrides;
+    VsyncTimeline::FrameRateOverrideMap frameRateOverrides;
     if (clearTimelines) {
         if (!mTimelines.empty() &&
             FlagManager::getInstance().bugfix_vsync_predictor_phase_mismatch()) {
@@ -831,7 +792,7 @@ void VSyncPredictor::clearTimestamps(bool clearTimelines) {
     if (mTimelines.empty()) {
         mLastCommittedVsync = TimePoint::fromNs(0);
         mTimelines.emplace_back(mLastCommittedVsync, mIdealPeriod, mRenderRateOpt,
-                                std::unordered_map<uid_t, Fps>{});
+                                VsyncTimeline::FrameRateOverrideMap{});
     } else if (clearTimelines) {
         while (mTimelines.size() > 1) {
             mTimelines.pop_front();
@@ -896,17 +857,12 @@ VSyncTracker::HwVsyncStability VSyncPredictor::calculateVsyncStability(nsecs_t t
                     // Calculate Standard Deviation. High stddev indicates an inconsistent or
                     // jittery hardware signal, which makes prediction models unreliable.
                     if (mVsyncErrors.size() >= kAbsoluteMinSamplesForPrediction) {
-                        double sum = 0;
-                        for (size_t i = 0; i < mVsyncErrors.size(); i++) {
-                            sum += static_cast<double>(mVsyncErrors[i]);
+                        nsecs_t errors[kMaxVsyncErrors];
+                        const size_t n = std::min(mVsyncErrors.size(), kMaxVsyncErrors);
+                        for (size_t i = 0; i < n; i++) {
+                            errors[i] = mVsyncErrors[i];
                         }
-                        const double mean = sum / mVsyncErrors.size();
-                        double sumSqDiff = 0;
-                        for (size_t i = 0; i < mVsyncErrors.size(); i++) {
-                            sumSqDiff += std::pow(static_cast<double>(mVsyncErrors[i]) - mean, 2);
-                        }
-                        const double stddev = std::sqrt(sumSqDiff / mVsyncErrors.size());
-                        stability.stddev = static_cast<nsecs_t>(stddev);
+                        stability.stddev = sf_rs_vsync_stability_stddev(errors, n);
                     }
                 }
             }
@@ -952,7 +908,7 @@ void VSyncPredictor::purgeTimelines(android::TimePoint now) {
         auto overrides = (!mTimelines.empty() &&
                           FlagManager::getInstance().bugfix_vsync_predictor_phase_mismatch())
                 ? mTimelines.back().getFrameRateOverrides()
-                : std::unordered_map<uid_t, Fps>{};
+                : VsyncTimeline::FrameRateOverrideMap{};
         mTimelines.clear();
         mLastCommittedVsync = TimePoint::fromNs(0);
         mTimelines.emplace_back(mLastCommittedVsync, mIdealPeriod, mRenderRateOpt,
@@ -979,7 +935,7 @@ auto VSyncPredictor::VsyncTimeline::makeVsyncSequence(TimePoint knownVsync)
 
 VSyncPredictor::VsyncTimeline::VsyncTimeline(TimePoint knownVsync, Period idealPeriod,
                                              std::optional<Fps> renderRateOpt,
-                                             std::unordered_map<uid_t, Fps> frameRateOverrides)
+                                             FrameRateOverrideMap frameRateOverrides)
       : mIdealPeriod(idealPeriod),
         mRenderRateOpt(renderRateOpt),
         mFrameRateOverrides(std::move(frameRateOverrides)),
@@ -1010,7 +966,7 @@ void VSyncPredictor::VsyncTimeline::freeze(Model model, TimePoint lastVsync,
 }
 
 int64_t VSyncPredictor::VsyncTimeline::getFreezeSequencePhase(
-        Model model, nsecs_t vsync, const std::unordered_map<uid_t, Fps>& overrides) {
+        Model model, nsecs_t vsync, const FrameRateOverrideMap& overrides) {
     static constexpr uint32_t kCapacity = 10;
     ftl::SmallSet<Fps, kCapacity, FpsApproxEqual> overridesSet;
     for (auto [_, frameRate] : overrides) {

@@ -15,6 +15,8 @@
  */
 
 #include <FrontEnd/LayerHierarchy.h>
+#include <ftl/small_vector.h>
+#include <surfaceflinger_rs.h>
 #include <utils/Log.h>
 #include <iterator>
 #include <optional>
@@ -45,18 +47,32 @@ void MergeableHierarchy::constructSnapshot(LayerSnapshotBuilder& builder,
 
     auto layer = mRoot.hierarchy->getLayer();
 
-    auto localArgs = args;
-    localArgs.forceUpdate = LayerSnapshotBuilder::ForceUpdateFlags::ALL;
-    localArgs.root = *mRoot.hierarchy;
     auto cropRect = Rect(layer->getCroppedBufferSize(layer->getBufferSize(0)));
-
     auto bounds = Rect(cropRect).offsetToOrigin();
 
-    if (!bounds.isEmpty()) {
-        localArgs.parentCrop = bounds.toFloatRect();
-    } else {
-        localArgs.parentCrop = std::nullopt;
-    }
+    LayerSnapshotBuilder::Args localArgs{
+            .root = *mRoot.hierarchy,
+            .offscreenRoot = args.offscreenRoot,
+            .layerLifecycleManager = args.layerLifecycleManager,
+            .forceUpdate = LayerSnapshotBuilder::ForceUpdateFlags::ALL,
+            .includeMetadata = args.includeMetadata,
+            .displays = args.displays,
+            .displayChanges = args.displayChanges,
+            .globalShadowSettings = args.globalShadowSettings,
+            .forceFullDamage = args.forceFullDamage,
+            .parentCrop = !bounds.isEmpty() ? std::make_optional(bounds.toFloatRect())
+                                            : std::nullopt,
+            .excludeLayerIds = args.excludeLayerIds,
+            .supportedLayerGenericMetadata = args.supportedLayerGenericMetadata,
+            .genericLayerMetadataKeyMap = args.genericLayerMetadataKeyMap,
+            .skipRoundCornersWhenProtected = args.skipRoundCornersWhenProtected,
+            .rootSnapshot = args.rootSnapshot,
+            .mergeableHierarchyManager = args.mergeableHierarchyManager,
+            .ooprServer = args.ooprServer,
+            .exclusionMask = args.exclusionMask,
+            .shaderRegistry = args.shaderRegistry,
+            .isProtoVmTracingActive = args.isProtoVmTracingActive,
+    };
 
     builder.update(localArgs);
 
@@ -67,28 +83,15 @@ void MergeableHierarchy::constructSnapshot(LayerSnapshotBuilder& builder,
 
     auto debugName = std::format("flattenedHierarchy{}", getId());
     Rect snapshotBounds;
+    ftl::SmallVector<SfFloatRect, 32> visibleBoundsRects;
     builder.forEachVisibleSnapshot([&](std::unique_ptr<frontend::LayerSnapshot>& snapshot) {
         if (!snapshot->hasSomethingToDraw()) {
             return;
         }
 
         if (bounds.isEmpty() && !snapshot->croppedBufferSize.get().isEmpty()) {
-            if (!snapshotBounds.isValid()) {
-                snapshotBounds = Rect(snapshot->transformedBounds.get());
-            } else {
-                snapshotBounds.left =
-                        std::min(snapshotBounds.left,
-                                 static_cast<int32_t>(snapshot->transformedBounds.get().left));
-                snapshotBounds.top =
-                        std::min(snapshotBounds.top,
-                                 static_cast<int32_t>(snapshot->transformedBounds.get().top));
-                snapshotBounds.right =
-                        std::max(snapshotBounds.right,
-                                 static_cast<int32_t>(snapshot->transformedBounds.get().right));
-                snapshotBounds.bottom =
-                        std::max(snapshotBounds.bottom,
-                                 static_cast<int32_t>(snapshot->transformedBounds.get().bottom));
-            }
+            const FloatRect& tb = snapshot->transformedBounds.get();
+            visibleBoundsRects.push_back(SfFloatRect{tb.left, tb.top, tb.right, tb.bottom});
         }
 
         auto it = legacyLayers.find(static_cast<uint32_t>(snapshot->sequence.get()));
@@ -101,6 +104,16 @@ void MergeableHierarchy::constructSnapshot(LayerSnapshotBuilder& builder,
                 layerFE->mSnapshot->geomLayerTransform.get().inverse();
         layers.emplace_back(legacyLayer, std::move(layerFE));
     });
+
+    if (bounds.isEmpty() && !visibleBoundsRects.empty()) {
+        SfFloatRect merged{};
+        if (sf_rs_merge_bounds_f32(visibleBoundsRects.data(), visibleBoundsRects.size(), &merged)) {
+            snapshotBounds = Rect(static_cast<int32_t>(merged.left),
+                                  static_cast<int32_t>(merged.top),
+                                  static_cast<int32_t>(merged.right),
+                                  static_cast<int32_t>(merged.bottom));
+        }
+    }
 
     if (layers.empty()) {
         mSnapshot = nullptr;
