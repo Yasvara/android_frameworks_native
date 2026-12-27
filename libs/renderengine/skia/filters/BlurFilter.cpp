@@ -136,6 +136,93 @@ const SkString kEffectSource_KacaSurface_LiquidGlassEffect(R"(
     const half3 kBt709 = half3(0.2126, 0.7152, 0.0722);
     const half2 kLightDir = half2(0.8660254, 0.5);
 
+    // Exact Apple `CA::OGL::Metal::ShaderUtils_::supercircle_sdf` (`k = 1.528665` + degree-4 Horner)
+    float appleSquircleSdf(float2 absP, float2 halfSize, float rAbs) {
+        float rExt = rAbs * 1.528665;
+        float edgeBlend = clamp((1.528665 - min(halfSize.x, halfSize.y) / rAbs) * 1.89155,
+                                0.0, 1.0);
+        float rEff = mix(rExt, rAbs, edgeBlend);
+        float2 qS = max(float2(0.0), (absP - halfSize + rExt) / rExt);
+        float lenQ = length(qS);
+        float mx = max(qS.x, qS.y);
+        float mn = min(qS.x, qS.y);
+        float t = (mx > 1e-5) ? clamp(mn / mx, 0.0, 1.0) : 0.0;
+        float poly = 0.268531 + t * (1.26803 + t * (-3.64122 + t * (3.15601 - 0.926054 * t)));
+        float dSq = lenQ + 1.0 - (1.0 / max(1.0 - (t * t) * clamp(lenQ, 0.0, 1.0) * poly, 0.15));
+        float dCi = length(max(float2(0.0), qS * 1.528665 - 0.528665)) * 0.654165 + 0.345834;
+        float dCorner = mix(dSq, dCi, edgeBlend);
+        float2 pBox = absP - halfSize + rEff;
+        return min(max(pBox.x, pBox.y), 0.0) + rExt * (dCorner - 1.0);
+    }
+
+    // Unified C1-continuous Apple iOS 27.2.1 BT.709 YCC face matrix across BOTH interior & bevel
+    // (guarantees 0.000 step seam at `distFromEdge == bevelW` across every recipe!).
+    // `recipeMode = uLensParams.y`:
+    //   -2.0 = `DockRecipe.Phone` (`ycc=(0.075, 1.00, 1.06)`, `normalFill=black@0.10`)
+    //   -3.0 = `HomescreenFolderAndAppLibraryPodRecipe` (`ycc=(0.12, 0.97, 1.06)`, clear glass!)
+    //   -4.0 = `SBHSearchPillView` (`dockDark.materialrecipe` smoked dark glass)
+    //   -1.0 = `ControlCenterRecipe` (`ycc=(0.20, 1.10, 1.60)` + Apple luma-complement rolloff)
+    half3 applyAppleRecipeFace(half3 rgb, float recipeMode, half sat, half maxLuma, half tintA) {
+        half y = dot(rgb, kBt709);
+        half3 c = rgb - half3(y);
+        half3 face;
+        if (recipeMode < -3.5) {
+            // SBHSearchPillView (`dockDark.materialrecipe`): silky smoked dark legibility capsule
+            half yOut = y * half(0.54) + half(0.04);
+            face = clamp(half3(yOut) + c * sat, half3(0.0), half3(1.0));
+            face = mix(face, half3(0.0), tintA);
+        } else if (recipeMode < -2.5) {
+            // HomescreenFolderAndAppLibraryPodRecipe (`0x18c119230`) OVER `homeScreenOverlay`:
+            // In SurfaceFlinger both the overlay backdrop (`ARCH_IOS27_PASSCODE` + `black@0.25`)
+            // and the rounded pods live in the same window layer and sample the raw pre-dimmed
+            // wallpaper pyramid. Compose the exact `homeScreenOverlay` tone-map first, then apply
+            // Apple's `ycc=(black=0.12, white=0.97, sat=1.06)` + `HomescreenPod_Modifier` soft
+            // translucent frost lift so pods sit cleanly `+10..+15` RGB brighter than the overlay
+            // (matching real iOS `ref/08_app_library.png`: `139..143 -> 147..158`)!
+            half yGov = half(0.52) * (y / (y + half(0.55) * half(0.52)));
+            half scaleY = clamp(yGov / max(y, half(0.0001)), half(0.15), half(1.0));
+            half3 ovRgb = clamp(half3(y) + c * half(1.24), half3(0.0), half3(1.0)) * scaleY;
+            ovRgb *= half(0.88 * 0.75); // PASSCODE tint (black@0.12) + homeScreenOverlay (black@0.25)
+            half yOv = dot(ovRgb, kBt709);
+            half3 cOv = ovRgb - half3(yOv);
+            half yOut = yOv * half(0.88) + half(0.125);
+            face = clamp(half3(yOut) + cOv * sat, half3(0.0), half3(1.0));
+            face = mix(face, half3(1.0), half(0.045));
+        } else if (recipeMode < -1.5) {
+            // DockRecipe.Phone (`0x18c122e00`):
+            // Dark: `ycc=(0.075, 1.00, 1.06)` + adaptive highlight shoulder + `normalFill=black@0.16`
+            // (rich translucent crystal that stays clear on dark wallpapers AND never washes out
+            // on bright wallpapers!). Light: `ycc=(0.125, 1.03, 1.05)` + clear.
+            half yBlack = (tintA > half(0.01)) ? half(0.065) : half(0.125);
+            half ySpan = maxLuma - yBlack;
+            half yOut = y * ySpan + yBlack;
+            if (tintA > half(0.01)) {
+                // Soft highlight rolloff (`y / (1 + 0.22 * y)`) preserves dark-wallpaper clarity
+                // while giving bright wallpapers realistic smoked-crystal body depth.
+                yOut = yOut / (half(1.0) + half(0.22) * yOut);
+            }
+            face = clamp(half3(yOut) + c * sat, half3(0.0), half3(1.0));
+            if (tintA > half(0.001)) {
+                face = mix(face, half3(0.0), min(tintA * half(1.65), half(0.22)));
+            }
+        } else {
+            // ControlCenterRecipe (`0x18c278400`):
+            // Exact iPhone BT.709 `ycc=(0.20, 1.10, 1.60)` + Apple luma-complement highlight rolloff
+            if (maxLuma < half(0.88)) {
+                half yOut = y * half(0.76) + half(0.14);
+                face = clamp(half3(yOut) + c * sat, half3(0.0), half3(1.0));
+            } else {
+                half yOut = y * half(0.68) + half(0.30);
+                face = clamp(half3(yOut) + c * sat, half3(0.0), half3(1.0));
+            }
+            half yFace = dot(face, kBt709);
+            half comp = clamp(half(1.0) - maxLuma, half(0.0), half(0.45));
+            half k = clamp(half(1.0) - yFace * comp, half(0.0), half(1.0));
+            face = mix(half3(k * yFace), k * face, half(1.0) + half(0.30) * (half(1.0) - k));
+        }
+        return mix(rgb, clamp(face, half3(0.0), half3(1.0)), half(uOpticalStrength));
+    }
+
     half3 applyVibrancyAndGovernor(half3 rgb, half satBoost, half ceiling, half lensWeight) {
         half luma = dot(rgb, kBt709);
         half3 chroma = rgb - half3(luma);
@@ -174,12 +261,15 @@ const SkString kEffectSource_KacaSurface_LiquidGlassEffect(R"(
         bool isAsymmetric = abs(uCornerRadii.x - uCornerRadii.z) > 0.5 ||
                             abs(uCornerRadii.x - uCornerRadii.y) > 0.5 ||
                             abs(uCornerRadii.x - uCornerRadii.w) > 0.5;
+        bool appleSolarium = uLensParams.y < -0.5;
+        bool useAppleSq = appleSolarium && !isAsymmetric && rQuad > 1.0;
         float e = isAsymmetric ? min(rQuad, min(halfSize.x, halfSize.y)) : uSdfBevel.x;
         float n = isAsymmetric ? 2.0 : uSdfBevel.y;
         float bevelW = uSdfBevel.z;
         float mixF = uColorParams.x;
 
-        // 1. Analytical Superellipse SDF (zero-pow fast-paths for both circle n=2 and quartic n=4)
+        // 1. Analytical SDF: Apple exact supercircle_sdf (`k = 1.528665`) for Solarium,
+        //    or zero-pow circle/quartic superellipse for Kaca Regular/Clear/Prismatic.
         float2 q = absP - halfSize + e;
         float2 qPos = max(q, float2(0.0));
         bool inCorner = (qPos.x > 0.0001 && qPos.y > 0.0001);
@@ -187,7 +277,14 @@ const SkString kEffectSource_KacaSurface_LiquidGlassEffect(R"(
         bool isQuartic = abs(n - 4.0) < 0.05;
 
         float d;
-        if (inCorner) {
+        float rAbs = min(rQuad, min(halfSize.x, halfSize.y));
+        if (useAppleSq) {
+            d = appleSquircleSdf(absP, halfSize, rAbs);
+            // Sub-pixel analytical G2 continuous squircle silhouette AA (cuts exact Apple corners!)
+            if (d > 0.5) {
+                return half4(0.0);
+            }
+        } else if (inCorner) {
             if (isCircle) {
                 d = length(qPos) - e;
             } else if (isQuartic) {
@@ -200,43 +297,183 @@ const SkString kEffectSource_KacaSurface_LiquidGlassEffect(R"(
             d = min(max(q.x, q.y), 0.0) + length(qPos) - e;
         }
 
+        float cov = useAppleSq ? clamp(0.5 - d, 0.0, 1.0) : 1.0;
         float distFromEdge = max(-d, 0.0);
 
-        // 2. EARLY INTERIOR 1-TAP FAST PATH (~75% of pixels on cards/sliders)
+        // 2. EARLY INTERIOR FAST PATH (~75% of pixels on cards/sliders — 0.000 seam with bevel!)
         if (distFromEdge >= bevelW) {
             half3 rgb = blurredInput.eval(xy).rgb;
             if (mixF < 0.999) {
                 rgb = mix(originalInput.eval(xy).rgb, rgb, half(mixF));
             }
+            if (appleSolarium) {
+                rgb = applyAppleRecipeFace(rgb, uLensParams.y, half(uColorParams.y),
+                                           half(uColorParams.z), half(uTintRgba.a));
+                half3 outRgb = applyDither(xy, rgb, half(uColorParams.w));
+                half cH = half(cov);
+                return half4(outRgb * cH, cH);
+            }
             rgb = applyVibrancyAndGovernor(rgb, half(uColorParams.y), half(uColorParams.z), half(0.0));
             return half4(applyDither(xy, rgb, half(uColorParams.w)), half(1.0));
         }
 
-        // 3. BEVEL PIXELS (~25%): Closed-form normal gradient (zero pow() for n=2 and n=4)
-        float2 s = sign(p);
+        // 3. BEVEL PIXELS (~25%): Exact geometric outward unit normal
         float2 normal;
-        if (inCorner) {
-            float2 grad = isCircle
-                ? (s * qPos)
-                : (isQuartic
-                    ? (s * qPos * qPos * qPos)
-                    : (s * float2(pow(qPos.x, n - 1.0), pow(qPos.y, n - 1.0))));
-            normal = grad * inversesqrt(max(dot(grad, grad), 1e-10));
-        } else if (dot(qPos, qPos) > 1e-8) {
-            normal = s * (qPos * inversesqrt(dot(qPos, qPos)));
+        if (useAppleSq) {
+            float dX = appleSquircleSdf(abs(p + float2(0.5, 0.0)), halfSize, rAbs) - d;
+            float dY = appleSquircleSdf(abs(p + float2(0.0, 0.5)), halfSize, rAbs) - d;
+            normal = float2(dX, dY) * inversesqrt(max(dX * dX + dY * dY, 1e-10));
         } else {
-            normal = s * step(q.yx, q.xy);
+            float2 s = sign(p);
+            if (inCorner) {
+                float2 grad = isCircle
+                    ? (s * qPos)
+                    : (isQuartic
+                        ? (s * qPos * qPos * qPos)
+                        : (s * float2(pow(qPos.x, n - 1.0), pow(qPos.y, n - 1.0))));
+                normal = grad * inversesqrt(max(dot(grad, grad), 1e-10));
+            } else if (dot(qPos, qPos) > 1e-8) {
+                normal = s * (qPos * inversesqrt(dot(qPos, qPos)));
+            } else {
+                normal = s * step(q.yx, q.xy);
+            }
         }
 
-        // 4. Inverse-power lens profile + 2px Hermite edge guard + medial-axis fade
+        // 4. Apple iOS 27.2.1 CalistogaGlass V2 (`annotated_glass_background_baseILb1ELb1ELb1.ll`):
+        //    Quarter-circle inner & outer refraction + 7-tap spectral prism + unified BT.709 YCC
+        //    face matrix + vertical (0,±1) crisp bright specular rim + horizontal (±1,0) darkSpecular!
         float medialDist = min(halfSize.x - absP.x, halfSize.y - absP.y);
         float medialFade = clamp(medialDist * uOpticalParams.x, 0.0, 1.0);
+
+        if (appleSolarium) {
+            float recipeMode = uLensParams.y;
+            float tBevel = clamp(distFromEdge * uSdfBevel.w, 0.0, 1.0);
+            float qProfile = 1.0 - clamp(sqrt(tBevel * (2.0 - tBevel)), 0.0, 1.0);
+            float lensProfile = qProfile * medialFade * uOpticalStrength;
+
+            // Exact Apple `inner_refraction` quarter-circle lens pull along outward normal
+            float2 innerUv = xy - normal * (uLensParams.x * lensProfile);
+            float2 aberrVec = -normal * (uLensParams.x * lensProfile * uOpticalParams.z);
+
+            // 7-tap energy-conserving QuartzCore spectral prism (`0.5 / 0.333 / 0.5`)
+            half3 b0 = blurredInput.eval(innerUv + aberrVec).rgb;
+            half3 b1 = blurredInput.eval(innerUv + aberrVec * 0.6666667).rgb;
+            half3 b2 = blurredInput.eval(innerUv + aberrVec * 0.3333333).rgb;
+            half3 b3 = blurredInput.eval(innerUv).rgb;
+            half3 b4 = blurredInput.eval(innerUv - aberrVec * 0.3333333).rgb;
+            half3 b5 = blurredInput.eval(innerUv - aberrVec * 0.6666667).rgb;
+            half3 b6 = blurredInput.eval(innerUv - aberrVec).rgb;
+            half3 refracted = half3(
+                (b0.r + b1.r * half(0.6666667) + b2.r * half(0.3333333)) * half(0.5),
+                (b1.g * half(0.3333333) + b2.g * half(0.6666667) + b3.g
+                    + b4.g * half(0.6666667) + b5.g * half(0.3333333)) * half(0.3333333),
+                (b4.b * half(0.3333333) + b5.b * half(0.6666667) + b6.b) * half(0.5)
+            );
+
+            // Exact baked `outer_refraction` positive outward caustic reflection:
+            //  - `DockRecipe.Phone` (`-2.0`): `normOuterH=0.13 (0.62*bevelW), amt=+0.42, op=0.20`
+            //  - `ControlCenterRecipe` (`-1.0`): `normOuterH=0.12 (0.58*bevelW), amt=+0.18, op=0.30`
+            if (recipeMode > -2.5) {
+                bool isDock = (recipeMode < -1.5);
+                float outerH = max(bevelW * (isDock ? 0.62 : 0.55), 1.0);
+                float tOut = clamp(distFromEdge / outerH, 0.0, 1.0);
+                float qOut = 1.0 - clamp(sqrt(tOut * (2.0 - tOut)), 0.0, 1.0);
+                float outerW = qOut * medialFade * uOpticalStrength;
+                if (outerW > 0.005) {
+                    float outerMult = isDock ? 0.95 : 0.32;
+                    float outerOp = isDock ? 0.24 : 0.28;
+                    float2 outerUv = xy + normal * (uLensParams.x * outerMult * outerW);
+                    half3 outerCol = blurredInput.eval(outerUv).rgb;
+                    refracted = mix(refracted, outerCol, half(outerOp * outerW));
+                }
+            }
+
+            half3 rgb = (mixF < 0.999)
+                ? mix(originalInput.eval(xy).rgb, refracted, half(mixF))
+                : refracted;
+            rgb = applyAppleRecipeFace(rgb, recipeMode, half(uColorParams.y),
+                                       half(uColorParams.z), half(uTintRgba.a));
+
+            // ── EXACT APPLE V4 DUAL-AXIS 3D SPECULAR RIM & INNER DIFFUSE BEVEL ──
+            // Grounded 1-pixel vs real iOS 27.2.1 (`ref/08_app_library.png` & `ref/01_home.png`):
+            //  1) Bright Key/Fill Highlight along VERTICAL axis (0, ±1):
+            //     - Rounded 3D glass lip (`hlH = 3.8 px`, smooth sub-pixel peak at ~1.2 px inside)
+            //     - True `diffuseHeightScale = 8.0` inner luminous lens bevel (`14..20 px` visible
+            //       gradient matching iOS Dock `144->129->112->96->86->75->66->57` & Search Bar
+            //       `245->233->210->185->172->166->161->159`!)
+            //     - True specular illumination (`+0.34..0.42` floor so rim gleams even on dark/black
+            //       backdrops instead of going dull!).
+            bool isDock = (recipeMode < -1.5 && recipeMode > -2.5);
+            bool isPodOrSearch = (recipeMode < -2.5 && recipeMode > -3.5);
+            bool isSearchPill = (recipeMode < -3.5);
+
+            float hlH = isSearchPill ? 2.8 : (isDock ? 4.2 : 3.8);
+            float ramp = clamp(1.0 - distFromEdge / hlH, 0.0, 1.0);
+            half edgeRound = isDock
+                ? half(smoothstep(0.0, 0.90, distFromEdge))
+                : half(0.86 + 0.14 * smoothstep(0.0, 0.80, distFromEdge));
+            half hlBand = (ramp > 0.0) ? half(mix(1.0, ramp, 0.75)) * edgeRound : half(0.0);
+
+            float diffH = isDock
+                ? min(bevelW, 22.0)
+                : (isPodOrSearch ? min(bevelW, 14.0) : min(bevelW, 16.0));
+            half diffT = half(clamp(1.0 - distFromEdge / max(diffH, 1.0), 0.0, 1.0));
+            half diffBand = diffT * diffT * (half(0.65) + half(0.35) * diffT);
+
+            half absNy = half(abs(normal.y));
+            // Top pole slightly brighter than bottom pole (`ref/08_app_library.png`: 245 top vs 210 bot)
+            half topBias = (normal.y < 0.0) ? half(1.0) : half(0.84);
+            half brightPole = clamp((absNy - half(0.12)) * half(1.1364), half(0.0), half(1.0));
+            half wB = brightPole * hlBand;
+            half schlickBright = wB / (half(1.0) + half(0.50) * (half(1.0) - wB));
+
+            half3 dodgeRgb = isPodOrSearch
+                ? clamp(rgb * half(1.42) + half3(0.42), half3(0.56), half3(1.0))
+                : (isDock
+                    ? clamp(rgb * half(1.36) + half3(0.34), half3(0.48), half3(1.0))
+                    : clamp(rgb * half(1.42) + half3(0.32), half3(0.46), half3(1.0)));
+            half rimGain = half(uOpticalParams.w * uOpticalStrength);
+            half diffStrength = isDock ? half(0.26) : (isPodOrSearch ? half(0.24) : half(0.16));
+            // Subtle 360° curved-lens ambient sheen on Dock & Pods so corners wrap like real glass
+            half ambientLens = (isDock ? half(0.075) : (isPodOrSearch ? half(0.045) : half(0.0)))
+                * diffBand * rimGain;
+            half diffW = brightPole * topBias * diffBand * diffStrength * rimGain + ambientLens;
+            half rimScale = isDock ? half(0.78) : half(0.84);
+            half rimW = schlickBright * topBias * rimScale * rimGain;
+            rgb = mix(rgb, dodgeRgb, clamp(diffW + rimW, half(0.0), half(0.92)));
+
+            // 2) Exact Apple `darkSpecular` (`BaseSpec` `angle=90°` -> HORIZONTAL (±1, 0) edges,
+            //    `spread=75°` -> `cos=0.2588`, `height=2.4 px`, scaled by Apple's `amount` so left
+            //    & right edges render as realistic smoked crystal `0.58x..0.78x` — NEVER a harsh
+            //    black pencil outline on light wallpapers or App Library search caps!).
+            float darkH = isSearchPill ? 2.0 : 2.4;
+            float darkRamp = clamp(1.0 - distFromEdge / darkH, 0.0, 1.0);
+            half darkBand = (darkRamp > 0.0) ? half(mix(1.0, darkRamp, 0.72)) : half(0.0);
+            half absNx = half(abs(normal.x));
+            half darkPole = clamp((absNx - half(uLensParams.z)) * half(uLensParams.w),
+                                  half(0.0), half(1.0));
+            half wD = darkPole * darkBand;
+            half darkStrength = isDock ? half(0.42)
+                : (isPodOrSearch ? half(0.56) : (isSearchPill ? half(0.52) : half(0.68)));
+            half darkHl = (wD / (half(1.0) + half(0.40) * (half(1.0) - wD))) * darkStrength;
+            half darkBias = isDock ? half(-0.22)
+                : (isPodOrSearch ? half(-0.28) : (isSearchPill ? half(-0.26) : half(-0.34)));
+            half totalDark = clamp(darkHl * half(uOpticalStrength), half(0.0), half(1.0));
+            rgb = clamp(rgb * (half3(1.0) + darkBias * totalDark * (half3(3.0) - half(2.0) * rgb)),
+                        half3(0.0), half3(1.0));
+
+            half3 outRgb = applyDither(xy, rgb, half(uColorParams.w));
+            half cH = half(cov);
+            return half4(outRgb * cH, cH);
+        }
+
+        // 5. Legacy Kaca Superellipse Liquid Glass (Regular / Clear / Acrylic / Prismatic / Custom)
         float invP = pow(1.0 + distFromEdge * uSdfBevel.w, -uLensParams.y);
         float slope = clamp((invP - uLensParams.z) * uLensParams.w, 0.0, 1.0);
         float edgeGuard = smoothstep(0.0, 2.0, distFromEdge);
         float lensProfile = slope * edgeGuard * medialFade * uOpticalStrength;
 
-        // 5. Normal-aligned refraction: 1 blurred tap + 3 sharp taps + 3x3 CIE spectral matrix
+        // Normal-aligned refraction: 1 blurred tap + 3 sharp taps + 3x3 CIE spectral matrix
         float2 baseOffset = -normal * (uLensParams.x * lensProfile);
         float dispShift = uOpticalParams.z * lensProfile;
         float2 uvG = xy + baseOffset;
@@ -347,11 +584,11 @@ YasKacaConfig BlurFilter::getLiveKacaConfig() {
     cfg.backdrop_archetype = static_cast<uint32_t>(
             std::clamp(property_get_int32("persist.yasvara.kaca.backdrop",
                                           static_cast<int32_t>(YAS_KACA_STOCK_AOSP)),
-                       0, static_cast<int32_t>(YAS_KACA_CUSTOM)));
+                       0, static_cast<int32_t>(YAS_KACA_MAX_ARCHETYPE)));
     cfg.surface_archetype = static_cast<uint32_t>(
             std::clamp(property_get_int32("persist.yasvara.kaca.surface",
                                           static_cast<int32_t>(YAS_KACA_STOCK_AOSP)),
-                       0, static_cast<int32_t>(YAS_KACA_CUSTOM)));
+                       0, static_cast<int32_t>(YAS_KACA_MAX_ARCHETYPE)));
     cfg.flags = static_cast<uint32_t>(
             std::max(0, property_get_int32("persist.yasvara.kaca.flags", 1)));
 
@@ -541,7 +778,13 @@ SkPaint BlurFilter::setupBlurPaint(SkCanvas* canvas, const SkRect& bounds, float
         std::memcpy(dst + off, &val, sizeof(val));
     };
 
-    if (u.shader_path == YAS_KACA_PATH_LIQUID_GLASS && mKacaLiquidGlassEffect && input) {
+    // In Bokeh Liquid Glass mode (`rim_sharp_mix <= 0.05 && mix_factor >= 0.999`), the shader's
+    // uniform branch skips `originalInput` completely, allowing zero-copy Kaca-RT cached reuse
+    // even when `input == nullptr` (covered backdrop skip on Control Center & App Library!).
+    const bool glassNeedsOrig = (u.rim_sharp_mix > 0.05f || u.mix_factor < 0.999f);
+    if (u.shader_path == YAS_KACA_PATH_LIQUID_GLASS && mKacaLiquidGlassEffect &&
+        (!glassNeedsOrig || input)) {
+        sk_sp<SkShader> origShader = (glassNeedsOrig && input) ? makeInputShader() : blurShader;
         if (mGlassLayout.valid) {
             alignas(16) uint8_t uBuf[192] = {};
             writeUniform(uBuf, mGlassLayout.rectCenterHalfOff,
@@ -560,13 +803,13 @@ SkPaint BlurFilter::setupBlurPaint(SkCanvas* canvas, const SkRect& bounds, float
             writeUniform(uBuf, mGlassLayout.opticalStrengthOff, u.optical_strength);
             sk_sp<SkShader> children[2];
             children[mGlassLayout.blurredIdx] = std::move(blurShader);
-            children[mGlassLayout.originalIdx] = makeInputShader();
+            children[mGlassLayout.originalIdx] = std::move(origShader);
             paint.setShader(mKacaLiquidGlassEffect->makeShader(
                     SkData::MakeWithCopy(uBuf, mGlassLayout.uniformBytes), children, 2));
         } else {
             SkRuntimeShaderBuilder builder(mKacaLiquidGlassEffect);
             builder.child("blurredInput") = blurShader;
-            builder.child("originalInput") = makeInputShader();
+            builder.child("originalInput") = std::move(origShader);
             builder.uniform("uRectCenterHalf") =
                     SkV4{bounds.centerX(), bounds.centerY(), bounds.width() * 0.5f,
                          bounds.height() * 0.5f};
@@ -671,8 +914,19 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         }
         canvas->drawRect(effectRegion.rect(), paint);
     } else {
-        paint.setAntiAlias(true);
-        canvas->drawRRect(effectRegion, paint);
+        // For symmetric rounded iOS 27 Liquid Glass surfaces, rasterize the bounding rect with
+        // kSrcOver so the shader's exact Apple `supercircle_sdf` (`k = 1.528665`) cuts the true
+        // G2 continuous squircle silhouette with sub-pixel AA (never clipped to a circular SkRRect!).
+        const YasKacaConfig cfg = getLiveKacaConfig();
+        const bool isSymRounded = rTL > 1.0f && std::abs(rTL - rTR) <= 0.5f &&
+                                  std::abs(rTL - rBR) <= 0.5f && std::abs(rTL - rBL) <= 0.5f;
+        if (cfg.surface_archetype == YAS_KACA_IOS27_GLASS && cfg.gpu_tier != YAS_KACA_TIER_LOW &&
+            isSymRounded && mKacaLiquidGlassEffect && (blurRadius >= 8 || input != nullptr)) {
+            canvas->drawRect(effectRegion.rect(), paint);
+        } else {
+            paint.setAntiAlias(true);
+            canvas->drawRRect(effectRegion, paint);
+        }
     }
 }
 

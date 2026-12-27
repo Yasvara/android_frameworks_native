@@ -15,6 +15,7 @@
 
 #include "../compat/SkiaGpuContext.h"
 #include "yasvara_compositor_ffi.h"
+#include "yasvara_kaca_ffi.h"
 
 namespace android {
 namespace renderengine {
@@ -50,6 +51,14 @@ public:
                            const sk_sp<SkSurface>* surfaces, uint32_t surfaceCount,
                            const YasVkBlurPlan& plan);
 
+    // Pure-Rust Kaca dual-output Vulkan 1.3 executor: invokes `yasvara_kaca_vk_record_passes()`
+    // directly into Skia Ganesh's active primary VkCommandBuffer, outputting BOTH the lush L1
+    // backdrop bokeh (return value) AND the dedicated 9-tap crisp optical glass buffer (`slot 4`)
+    // into `outCrispGlass`.
+    sk_sp<SkImage> executeKacaRust(SkiaGpuContext* context, const sk_sp<SkImage>& input,
+                                   const sk_sp<SkSurface>* surfaces, uint32_t surfaceCount,
+                                   const YasKacaVkPlan& plan, sk_sp<SkImage>* outCrispGlass);
+
     // Retires cached VkImageView/VkFramebuffer wrappers for deferred GPU-safe destruction
     // when preallocated AHardwareBuffer surfaces are destroyed/reallocated.
     void invalidateSlotCache();
@@ -61,7 +70,7 @@ private:
     static constexpr uint32_t kInputSetRingSize = 128;
     static constexpr uint32_t kMaxCachedSlots = 32;
     static constexpr uint32_t kSlotDescSetRingSize = 128;
-    static constexpr uint32_t kNumShaders = 4;
+    static constexpr uint32_t kNumShaders = YAS_KACA_NUM_PIPES;
 
     struct RetiredSlot {
         VkFramebuffer framebuffer = VK_NULL_HANDLE;

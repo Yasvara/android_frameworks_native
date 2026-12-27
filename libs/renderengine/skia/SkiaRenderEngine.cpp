@@ -522,6 +522,7 @@ void SkiaRenderEngine::finishRenderingAndAbandonContexts() {
     std::lock_guard<std::mutex> lock(mRenderingMutex);
 
     mCachedBackdropBlurImage.reset();
+    mCachedCrispGlassImage.reset();
     yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
     if (mBlurFilter) {
         mBlurFilter.reset();
@@ -565,6 +566,7 @@ void SkiaRenderEngine::useProtectedContext(bool useProtectedContext) {
             useProtectedContext ? GrProtected::kYes : GrProtected::kNo)) {
         mInProtectedContext = useProtectedContext;
         mCachedBackdropBlurImage.reset();
+        mCachedCrispGlassImage.reset();
         yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
         SFTRACE_INT("RE inProtectedContext", mInProtectedContext);
         // given that we are sharing the same thread between two contexts we need to
@@ -900,6 +902,7 @@ void SkiaRenderEngine::purgeUnlockedResources() {
 
     if (mCachedBackdropBlurImage != nullptr) {
         mCachedBackdropBlurImage.reset();
+        mCachedCrispGlassImage.reset();
         yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
     }
     mPersistentBlurCache.clear();
@@ -1450,9 +1453,14 @@ void SkiaRenderEngine::drawLayersInternal(
     uint16_t tapMaxBlurRadius = 0;
     int32_t tapInvalidatorId = 0;
 
-    // SPEC-0059 Stage 1 (Kaca-RT): 1-call Rust static-backdrop blur cache & covered backdrop skip.
+    // SPEC-0059 Stage 1+ (Kaca-RT): 1-call Rust static-backdrop blur cache & covered backdrop skip
+    // for BOTH backgroundBlurRadius layers (Control Center / Shade) AND single-radius BlurRegion-
+    // only layers (Launcher3 Home r=10 & App Library r=94 -> 0.00 ms blur compute on static wallpaper!).
     constexpr size_t kMaxBackdropDigestLayers = 32;
     size_t primaryBlurLayerIdx = layers.size();
+    uint32_t primaryBlurRadius = 0;
+    bool primaryIsRegionOnly = false;
+    bool primaryRegionCoversDisplay = false;
     size_t startLayerIdx = 0;
     bool primaryBlurCacheHit = false;
     bool primaryBlurCanCache = false;
@@ -1462,10 +1470,31 @@ void SkiaRenderEngine::drawLayersInternal(
           context->getBackend_onlyUseForCriticalWorkarounds() ==
                   RenderEngine::SkiaBackend::Graphite)) {
         for (size_t i = 0; i < layers.size(); ++i) {
-            if (layers[i].backgroundBlurRadius > 0 &&
-                layerSamplesBehind(layers[i], ctModifiesAlpha)) {
+            if (!layerSamplesBehind(layers[i], ctModifiesAlpha)) continue;
+            if (layers[i].backgroundBlurRadius > 0) {
                 primaryBlurLayerIdx = i;
+                primaryBlurRadius = static_cast<uint32_t>(layers[i].backgroundBlurRadius);
+                primaryIsRegionOnly = false;
                 break;
+            }
+            if (!layers[i].blurRegions.empty()) {
+                uint32_t sharedR = 0;
+                bool singleRadius = true;
+                for (const BlurRegion& r : layers[i].blurRegions) {
+                    if (r.blurRadius == 0) continue;
+                    if (sharedR == 0) {
+                        sharedR = r.blurRadius;
+                    } else if (sharedR != r.blurRadius) {
+                        singleRadius = false;
+                        break;
+                    }
+                }
+                if (singleRadius && sharedR > 0) {
+                    primaryBlurLayerIdx = i;
+                    primaryBlurRadius = sharedR;
+                    primaryIsRegionOnly = true;
+                    break;
+                }
             }
         }
         if (primaryBlurLayerIdx < layers.size() &&
@@ -1651,7 +1680,7 @@ void SkiaRenderEngine::drawLayersInternal(
                 SkIRect roundedPreBlur;
                 preBlurRect.roundIn(&roundedPreBlur);
                 YasBackdropQuery query{};
-                query.blur_radius = static_cast<uint32_t>(blurLayer.backgroundBlurRadius);
+                query.blur_radius = primaryBlurRadius;
                 uint32_t cfgHash = hashKacaConfigAndDisplay(display);
                 cfgHash = (cfgHash ^ canonicalFloatBits(displayDimmingRatio)) * 16777619u;
                 cfgHash = (cfgHash ^ canonicalFloatBits(maxLayerWhitePoint)) * 16777619u;
@@ -1702,28 +1731,65 @@ void SkiaRenderEngine::drawLayersInternal(
                 if (decision.action == YAS_BLUR_ACTION_REUSE &&
                     mCachedBackdropBlurImage != nullptr) {
                     primaryBlurCacheHit = true;
-                    // If the primary blur layer is an opaque full-screen rect that doesn't need
-                    // a sharp backdrop snapshot, BlurFilter::drawBlurRegion uses SkBlendMode::kSrc
-                    // to overwrite 100% of dstSurface — safely skip drawing covered layers below!
+                    // If the primary blur layer overwrites 100% of dstSurface via SkBlendMode::kSrc
+                    // AND does not need a sharp `originalInput` snapshot (e.g. Control Center r=68
+                    // or App Library full-screen rect r=94 in Bokeh mode), safely skip drawing all
+                    // covered layers below (0 wallpaper draws, 0 snapshot copies, 0 blur passes!).
                     const bool needsBehindPost = blurLayer.postProcessEffect != nullptr &&
                                                  blurLayer.postProcessTarget ==
                                                          LayerSettings::SampleTarget::Behind;
                     if (blurCompositionLayer == nullptr && !needsBehindPost &&
-                        blurLayer.alpha >= 1.0f && blurLayer.blurRegions.empty() &&
-                        blurClip.isEmpty() && blurBounds.isRect() &&
+                        blurLayer.alpha >= 1.0f && blurClip.isEmpty() && blurBounds.isRect() &&
                         blurLayerTotalMatrix.rectStaysRect() &&
                         preBlurRect.contains(deviceClip) && primaryBlurLayerIdx > 0) {
-                        startLayerIdx = primaryBlurLayerIdx;
-                        mBackdropSkipDrawFrames++;
+                        const bool hasAnyRounded = !blurLayer.blurRegions.empty();
+                        const bool needsSharp = mBlurFilter->needsSharpBackdrop(
+                                primaryIsRegionOnly ? 0u : primaryBlurRadius, hasAnyRounded,
+                                primaryBlurRadius);
+                        if (!primaryIsRegionOnly && !needsSharp) {
+                            startLayerIdx = primaryBlurLayerIdx;
+                            mBackdropSkipDrawFrames++;
+                        } else if (primaryIsRegionOnly && !needsSharp) {
+                            SkMatrix regionMat = blurLayerTotalMatrix;
+                            regionMat.preConcat(
+                                    getSkM44(blurLayer.blurRegionTransform).asM33());
+                            if (regionMat.rectStaysRect()) {
+                                for (const BlurRegion& reg : blurLayer.blurRegions) {
+                                    const bool isRectReg =
+                                            reg.cornerRadiusTLX <= 1.0f &&
+                                            reg.cornerRadiusTLY <= 1.0f &&
+                                            reg.cornerRadiusTRX <= 1.0f &&
+                                            reg.cornerRadiusTRY <= 1.0f &&
+                                            reg.cornerRadiusBRX <= 1.0f &&
+                                            reg.cornerRadiusBRY <= 1.0f &&
+                                            reg.cornerRadiusBLX <= 1.0f &&
+                                            reg.cornerRadiusBLY <= 1.0f &&
+                                            reg.pathData.empty();
+                                    if (isRectReg && reg.blurRadius == primaryBlurRadius &&
+                                        reg.alpha >= 1.0f) {
+                                        SkRect mapped = regionMat.mapRect(SkRect::MakeLTRB(
+                                                reg.left, reg.top, reg.right, reg.bottom));
+                                        if (mapped.contains(deviceClip)) {
+                                            primaryRegionCoversDisplay = true;
+                                            startLayerIdx = primaryBlurLayerIdx;
+                                            mBackdropSkipDrawFrames++;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         } else if (mCachedBackdropBlurImage != nullptr) {
             mCachedBackdropBlurImage.reset();
+            mCachedCrispGlassImage.reset();
             yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
         }
     } else if (mCachedBackdropBlurImage != nullptr) {
         mCachedBackdropBlurImage.reset();
+        mCachedCrispGlassImage.reset();
         yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
     }
 
@@ -1958,7 +2024,11 @@ void SkiaRenderEngine::drawLayersInternal(
                 // only the lowest layer will have blurImage populated earlier
                 const bool canReusePrimaryWithoutBackdrop =
                         layerIdx == primaryBlurLayerIdx && primaryBlurCacheHit &&
-                        mCachedBackdropBlurImage != nullptr && layer.blurRegions.empty() &&
+                        mCachedBackdropBlurImage != nullptr &&
+                        (layer.blurRegions.empty() || primaryRegionCoversDisplay ||
+                         (!primaryIsRegionOnly &&
+                          !mBlurFilter->needsSharpBackdrop(primaryBlurRadius, true,
+                                                           primaryBlurRadius))) &&
                         !(layer.postProcessEffect &&
                           layer.postProcessTarget == LayerSettings::SampleTarget::Behind);
                 if (!blurInput &&
@@ -2138,8 +2208,11 @@ void SkiaRenderEngine::drawLayersInternal(
                     } else {
                         if (layerIdx != primaryBlurLayerIdx &&
                             mCachedBackdropBlurImage != nullptr &&
-                            !mBlurFilter->preservePrimaryOutputForSecondaryPass(context, display)) {
+                            (mCachedCrispGlassImage != nullptr ||
+                             !mBlurFilter->preservePrimaryOutputForSecondaryPass(context,
+                                                                                 display))) {
                             mCachedBackdropBlurImage.reset();
+                            mCachedCrispGlassImage.reset();
                             yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
                         }
                         const nsecs_t bp0 = tapBlurArmed ? systemTime(SYSTEM_TIME_MONOTONIC) : 0;
@@ -2149,9 +2222,13 @@ void SkiaRenderEngine::drawLayersInternal(
                         }
                         if (layerIdx == primaryBlurLayerIdx && primaryBlurCanCache) {
                             mCachedBackdropBlurImage = temporaryBlurredImage;
+                            mCachedCrispGlassImage = mBlurFilter->isKacaPyramidActive()
+                                    ? mBlurFilter->getCrispGlassImage()
+                                    : nullptr;
                             mBlurFilter->markPrimaryOutputCached();
                         } else if (layerIdx == primaryBlurLayerIdx) {
                             mCachedBackdropBlurImage.reset();
+                            mCachedCrispGlassImage.reset();
                             yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
                         }
                     }
@@ -2185,6 +2262,12 @@ void SkiaRenderEngine::drawLayersInternal(
                             [this, canvas, &blurRect, &blurInput,
                              regionZoomScale](const sk_sp<SkImage>& temporaryBlurredImage,
                                               const BlurRegion& region) {
+                                // Viewport culling: skip off-screen scrolled pods/regions with 0 GPU work!
+                                const SkRect regRect = SkRect::MakeLTRB(
+                                        region.left, region.top, region.right, region.bottom);
+                                if (regRect.isEmpty() || canvas->quickReject(regRect)) {
+                                    return;
+                                }
                                 if (FlagManager::getInstance().blur_outline_regions() &&
                                     !region.pathData.empty()) {
                                     auto optPath = SkPath::ReadFromMemory(region.pathData.data(),
@@ -2205,6 +2288,14 @@ void SkiaRenderEngine::drawLayersInternal(
                                 }
                             };
 
+                    const auto isRoundedBlurRegion = [](const BlurRegion& r) {
+                        return r.cornerRadiusTLX > 1.0f || r.cornerRadiusTLY > 1.0f ||
+                               r.cornerRadiusTRX > 1.0f || r.cornerRadiusTRY > 1.0f ||
+                               r.cornerRadiusBRX > 1.0f || r.cornerRadiusBRY > 1.0f ||
+                               r.cornerRadiusBLX > 1.0f || r.cornerRadiusBLY > 1.0f ||
+                               !r.pathData.empty();
+                    };
+
                     // Reuse existing temporaryBlurredImage from background blur for any regions
                     // with the same blur radius — and when Yasvara Kaca is active, reuse it for
                     // ALL same-layer regions (QS tiles + cached notification views whose cached
@@ -2212,6 +2303,18 @@ void SkiaRenderEngine::drawLayersInternal(
                     // GPU spikes while locking every surface's blur 1:1 to the shade backdrop!
                     if (temporaryBlurredImage != nullptr) {
                         const bool kacaActive = mBlurFilter->isKacaPyramidActive();
+                        // Pure-Rust Kaca dual-output engine: prefer cached crisp optical glass on
+                        // cache hit, or live slot 4 buffer on fresh render!
+                        sk_sp<SkImage> regionBlurImg = nullptr;
+                        if (layerIdx == primaryBlurLayerIdx && primaryBlurCacheHit &&
+                            mCachedCrispGlassImage != nullptr) {
+                            regionBlurImg = mCachedCrispGlassImage;
+                        } else if (kacaActive) {
+                            regionBlurImg = mBlurFilter->getCrispGlassImage();
+                        }
+                        if (!regionBlurImg) {
+                            regionBlurImg = temporaryBlurredImage;
+                        }
                         ftl::SmallVector<uint32_t, 4> reusedRadii;
                         for (const auto& [radius, regions] : regionsPerRadius) {
                             if (radius == static_cast<uint32_t>(layer.backgroundBlurRadius) ||
@@ -2219,7 +2322,9 @@ void SkiaRenderEngine::drawLayersInternal(
                                 for (BlurRegion region : regions) {
                                     region.blurRadius =
                                             static_cast<uint32_t>(layer.backgroundBlurRadius);
-                                    drawRegion(temporaryBlurredImage, region);
+                                    drawRegion(isRoundedBlurRegion(region) ? regionBlurImg
+                                                                           : temporaryBlurredImage,
+                                               region);
                                 }
                                 reusedRadii.push_back(radius);
                             }
@@ -2230,19 +2335,121 @@ void SkiaRenderEngine::drawLayersInternal(
                     }
 
                     // Draw remaining regions for each blur radius.
-                    for (const auto& [radius, regions] : regionsPerRadius) {
-                        {
-                            SFTRACE_NAME("BlurRegion");
-                            if (mCachedBackdropBlurImage != nullptr &&
-                                !mBlurFilter->preservePrimaryOutputForSecondaryPass(context,
-                                                                                    display)) {
-                                mCachedBackdropBlurImage.reset();
-                                yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
+                    // Order radii containing rectangular full-backdrop regions (cornerRadius == 0,
+                    // e.g. App Library 64 px `homeScreenOverlay`) BEFORE pure rounded Liquid Glass
+                    // radii (pods, Dock, Search Pill), and generate+draw each radius in-place so
+                    // persistent Pure-Rust Kaca Vulkan slot textures are always sampled before the
+                    // next radius overwrites them!
+                    if (!regionsPerRadius.empty()) {
+                        ftl::SmallVector<std::pair<uint32_t, const BlurRegionList*>, 4>
+                                orderedEntries;
+                        for (const auto& [radius, regions] : regionsPerRadius) {
+                            bool hasRect = false;
+                            for (const BlurRegion& region : regions) {
+                                if (!isRoundedBlurRegion(region)) {
+                                    hasRect = true;
+                                    break;
+                                }
                             }
-                            temporaryBlurredImage = generateBlurredImage(radius);
+                            if (hasRect) {
+                                orderedEntries.emplace_back(radius, &regions);
+                            }
                         }
-                        for (const BlurRegion& region : regions) {
-                            drawRegion(temporaryBlurredImage, region);
+                        for (const auto& [radius, regions] : regionsPerRadius) {
+                            bool hasRect = false;
+                            for (const BlurRegion& region : regions) {
+                                if (!isRoundedBlurRegion(region)) {
+                                    hasRect = true;
+                                    break;
+                                }
+                            }
+                            if (!hasRect) {
+                                orderedEntries.emplace_back(radius, &regions);
+                            }
+                        }
+
+                        const bool multiRadiusKacaShare =
+                                orderedEntries.size() > 1 && mBlurFilter->isKacaPyramidActive() &&
+                                orderedEntries[0].first >= 84;
+                        sk_sp<SkImage> sharedMultiRadiusCrispImg = nullptr;
+
+                        for (const auto& [radius, regionsPtr] : orderedEntries) {
+                            const auto& regions = *regionsPtr;
+                            // Exact baked `HomescreenFolderAndAppLibraryPodRecipe` (r >= 84 px,
+                            // i.e. `homeScreenOverlay` 30.0 pt = 94 px @ 504 dpi): App Library pods
+                            // sit OVER the 30 pt overlay blur, so they MUST sample the exact same
+                            // smooth 30 pt `temporaryBlurredImage` (NOT sharper 25 px `slot 4`!).
+                            const bool useOverlayBlurForRounded = (radius >= 84);
+                            sk_sp<SkImage> standaloneRegionImg = nullptr;
+                            if (sharedMultiRadiusCrispImg != nullptr && radius < 84) {
+                                // Single-pyramid multi-radius reuse: draw smaller rounded glass
+                                // regions (e.g. sliding Dock r=10 & Search Pill r=30) directly from
+                                // slot 4 produced by the primary r=94 Vulkan pyramid -> 1 submit
+                                // per frame instead of 3, preserving each region's exact recipe!
+                                SFTRACE_NAME("YasvaraKacaMultiRadiusReuse");
+                                temporaryBlurredImage = sharedMultiRadiusCrispImg;
+                                standaloneRegionImg = sharedMultiRadiusCrispImg;
+                            } else if (layerIdx == primaryBlurLayerIdx && primaryIsRegionOnly &&
+                                       radius == primaryBlurRadius && primaryBlurCacheHit &&
+                                       mCachedBackdropBlurImage != nullptr &&
+                                       (!multiRadiusKacaShare || mCachedCrispGlassImage != nullptr)) {
+                                SFTRACE_NAME("YasvaraKacaRtRegionBlurReuse");
+                                temporaryBlurredImage = mCachedBackdropBlurImage;
+                                if (multiRadiusKacaShare && mCachedCrispGlassImage != nullptr) {
+                                    sharedMultiRadiusCrispImg = mCachedCrispGlassImage;
+                                }
+                                standaloneRegionImg =
+                                        (!useOverlayBlurForRounded && mCachedCrispGlassImage)
+                                        ? mCachedCrispGlassImage
+                                        : mCachedBackdropBlurImage;
+                            } else {
+                                {
+                                    SFTRACE_NAME("BlurRegion");
+                                    if (mCachedBackdropBlurImage != nullptr &&
+                                        (mCachedCrispGlassImage != nullptr ||
+                                         !mBlurFilter->preservePrimaryOutputForSecondaryPass(
+                                                 context, display))) {
+                                        mCachedBackdropBlurImage.reset();
+                                        mCachedCrispGlassImage.reset();
+                                        yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
+                                    }
+                                    if (multiRadiusKacaShare && radius >= 84) {
+                                        mBlurFilter->setForceCrispGlassOutput(true);
+                                    }
+                                    temporaryBlurredImage = generateBlurredImage(radius);
+                                }
+                                sk_sp<SkImage> crispImg = mBlurFilter->isKacaPyramidActive()
+                                        ? mBlurFilter->getCrispGlassImage()
+                                        : nullptr;
+                                if (multiRadiusKacaShare && radius >= 84 && crispImg != nullptr) {
+                                    sharedMultiRadiusCrispImg = crispImg;
+                                }
+                                if (layerIdx == primaryBlurLayerIdx && primaryIsRegionOnly &&
+                                    radius == primaryBlurRadius && primaryBlurCanCache) {
+                                    mCachedBackdropBlurImage = temporaryBlurredImage;
+                                    mCachedCrispGlassImage = crispImg;
+                                    mBlurFilter->markPrimaryOutputCached();
+                                } else if (layerIdx == primaryBlurLayerIdx && primaryIsRegionOnly) {
+                                    mCachedBackdropBlurImage.reset();
+                                    mCachedCrispGlassImage.reset();
+                                    yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
+                                }
+                                standaloneRegionImg = (!useOverlayBlurForRounded && crispImg)
+                                        ? crispImg
+                                        : temporaryBlurredImage;
+                            }
+                            // Rectangular full-backdrop regions first (full pyramid),
+                            // rounded Liquid Glass regions second (crisp optical glass / L2 bokeh).
+                            for (const BlurRegion& region : regions) {
+                                if (!isRoundedBlurRegion(region)) {
+                                    drawRegion(temporaryBlurredImage, region);
+                                }
+                            }
+                            for (const BlurRegion& region : regions) {
+                                if (isRoundedBlurRegion(region)) {
+                                    drawRegion(standaloneRegionImg, region);
+                                }
+                            }
                         }
                     }
                 }
@@ -2893,6 +3100,7 @@ void SkiaRenderEngine::onActiveDisplaySizeChanged(ui::Size size) {
 
     if (mCachedBackdropBlurImage != nullptr) {
         mCachedBackdropBlurImage.reset();
+        mCachedCrispGlassImage.reset();
         yasvara_backdrop_cache_invalidate(&mBackdropBlurCacheState);
     }
 

@@ -55,7 +55,10 @@ rust_defaults {
 
 rust_ffi_static {
     name: "libinputflinger_rs",
-    defaults: ["libinputflinger_rs_defaults"],
+    defaults: [
+        "yasvara_hw_rust_defaults",
+        "libinputflinger_rs_defaults",
+    ],
 }
 
 rust_test {

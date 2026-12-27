@@ -79,6 +79,8 @@ public:
                                           LayerSwapChain* swapChain = nullptr) const override;
 
     float getOutputInverseScale() const override { return mLastOutputInvScale; }
+    sk_sp<SkImage> getCrispGlassImage() const override { return mLastCrispGlassImage; }
+    void setForceCrispGlassOutput(bool force) const override { mForceCrispGlassOutput = force; }
 
     bool areBuffersPreallocated(const SkiaGpuContext* context, ui::Size displaySize,
                                 LayerSwapChain* chain = nullptr) const override;
@@ -131,6 +133,7 @@ private:
 
     mutable float mLastOutputInvScale = kInverseInputScale;
     mutable bool mLastOutputWasKaca = false;
+    mutable bool mForceCrispGlassOutput = false;
     mutable bool mPrimaryOutputPinned = false;
     mutable bool mPinnedOutputWasKaca = false;
 
@@ -146,10 +149,13 @@ private:
     mutable ui::Size mUnprotectedDisplaySize;
     mutable ui::Size mProtectedDisplaySize;
 
-    // Lazily preallocated ceil-halved L1..L4 surfaces (0.5x..0.0625x) for Kaca pyramid.
+    // Lazily preallocated ceil-halved L1..L4 surfaces (0.5x..0.0625x) + dedicated crisp optical
+    // glass surface (slot 4, 0.5x = 640x1386 on onyx) for the pure-Rust Vulkan 1.3 Kaca engine.
     mutable std::shared_ptr<AutoBackendTexture::LocalRef>
             mKacaUnprotectedTextures[kMaxDownscaleSurfaces];
     mutable std::shared_ptr<AutoBackendTexture::LocalRef> mKacaUnprotectedAuxTexture;
+    mutable std::shared_ptr<AutoBackendTexture::LocalRef> mKacaUnprotectedCrispTexture;
+    mutable sk_sp<SkImage> mLastCrispGlassImage;
     mutable std::shared_ptr<AutoBackendTexture::LocalRef>
             mKacaProtectedTextures[kMaxDownscaleSurfaces];
     mutable ui::Size mKacaUnprotectedDisplaySize;

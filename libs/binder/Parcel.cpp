@@ -91,18 +91,10 @@ typedef uintptr_t binder_uintptr_t;
 #define PAD_SIZE_UNSAFE(s) (((s) + 3) & ~3UL)
 
 static size_t pad_size(size_t s) {
-#ifdef YASVARA_BINDER_RUST_CORE
-    const size_t padded = yasvara_binder_pad_size(s);
-    if (padded == std::numeric_limits<size_t>::max()) {
-        LOG_ALWAYS_FATAL("pad size too big %zu", s);
-    }
-    return padded;
-#else
     if (s > (std::numeric_limits<size_t>::max() - 3)) {
         LOG_ALWAYS_FATAL("pad size too big %zu", s);
     }
     return PAD_SIZE_UNSAFE(s);
-#endif
 }
 
 namespace android {
@@ -649,11 +641,7 @@ status_t Parcel::appendFrom(const Parcel* parcel, size_t offset, size_t len) {
     }
 
     // append data
-#ifdef YASVARA_BINDER_RUST_CORE
-    yasvara_binder_copy_bytes(mData + mDataPos, data + offset, len);
-#else
     memcpy(mData + mDataPos, data + offset, len);
-#endif
     mDataPos += len;
     if (mDataPos > mDataSize) mDataSize = mDataPos;
 
@@ -1168,7 +1156,6 @@ status_t Parcel::writeInterfaceToken(const char16_t* str, size_t len) {
     if (auto* kernelFields = maybeKernelFields()) {
 #ifdef BINDER_WITH_KERNEL_IPC
         const IPCThreadState* threadState = IPCThreadState::self();
-#ifdef YASVARA_BINDER_RUST_CORE
         const int32_t strictPolicy =
                 threadState->getStrictModePolicy() | IPCThreadState::STRICT_MODE_PENALTY_GATHER;
         const int32_t workSource = threadState->shouldPropagateWorkSource()
@@ -1179,16 +1166,9 @@ status_t Parcel::writeInterfaceToken(const char16_t* str, size_t len) {
         if (hdrDst != nullptr) {
             kernelFields->mRequestHeaderPresent = true;
             kernelFields->mWorkSourceRequestHeaderPosition = basePos + sizeof(int32_t);
-            yasvara_binder_pack_interface_header(
-                    static_cast<uint8_t*>(hdrDst), strictPolicy, workSource, kHeader);
+            const int32_t hdr[3] = {strictPolicy, workSource, kHeader};
+            memcpy(hdrDst, hdr, sizeof(hdr));
         }
-#else
-        writeInt32(threadState->getStrictModePolicy() | IPCThreadState::STRICT_MODE_PENALTY_GATHER);
-        updateWorkSourceRequestHeaderPosition();
-        writeInt32(threadState->shouldPropagateWorkSource() ? threadState->getCallingWorkSourceUid()
-                                                            : IPCThreadState::kUnsetWorkSource);
-        writeInt32(kHeader);
-#endif
 #else  // BINDER_WITH_KERNEL_IPC
         LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
         (void)kernelFields;
@@ -1397,12 +1377,7 @@ status_t Parcel::write(const void* data, size_t len)
 
     void* const d = writeInplace(len);
     if (d) {
-#ifdef YASVARA_BINDER_RUST_CORE
-        yasvara_binder_copy_bytes(static_cast<uint8_t*>(d),
-                                  static_cast<const uint8_t*>(data), len);
-#else
         memcpy(d, data, len);
-#endif
         return NO_ERROR;
     }
     return mError;
@@ -2268,11 +2243,7 @@ status_t Parcel::read(void* outData, size_t len) const
                 return err;
             }
         }
-#ifdef YASVARA_BINDER_RUST_CORE
-        yasvara_binder_copy_bytes(static_cast<uint8_t*>(outData), mData + mDataPos, len);
-#else
         memcpy(outData, mData+mDataPos, len);
-#endif
         mDataPos += pad_size(len);
         ALOGV("read Setting data pos of %p to %zu", this, mDataPos);
         return NO_ERROR;
@@ -2317,14 +2288,6 @@ status_t Parcel::readOutVectorSizeWithCheck(size_t elmSize, int32_t* size) const
     // High limit of 1MB since something this big could never be returned. Could
     // probably scope this down, but might impact very specific usecases.
     constexpr int32_t kMaxAllocationSize = 1 * 1000 * 1000;
-#ifdef YASVARA_BINDER_RUST_CORE
-    if (!yasvara_binder_check_vector_alloc_size(elmSize, *size, kMaxAllocationSize)) {
-        ALOGE("%s: vector allocation check failed (elmSize: %zu, size: %d, max: %d)",
-              __FUNCTION__, elmSize, *size, kMaxAllocationSize);
-        return NO_MEMORY;
-    }
-    return OK;
-#else
     // approximation, can't know max element size (e.g. if it makes heap
     // allocations)
     static_assert(sizeof(int) == sizeof(int32_t), "Android is LP64");
@@ -2341,7 +2304,6 @@ status_t Parcel::readOutVectorSizeWithCheck(size_t elmSize, int32_t* size) const
     }
 
     return OK;
-#endif
 }
 
 template<class T>
@@ -3496,15 +3458,6 @@ status_t Parcel::growData(size_t len)
         return BAD_VALUE;
     }
 
-#ifdef YASVARA_BINDER_RUST_CORE
-    const size_t newSize = yasvara_binder_calc_grow_capacity(mDataSize, len, 128);
-    if (newSize == 0) {
-        ALOGE("%s: cannot resize to grow data (len: %zu, mDataSize: %zu)", __FUNCTION__, len,
-              mDataSize);
-        return NO_MEMORY;
-    }
-    return continueWrite(newSize);
-#else
     if (len > SIZE_MAX - mDataSize) {
         ALOGE("%s: attempt to grow data past the max size (len: %zu mDataSize: %zu)", __FUNCTION__,
               len, mDataSize);
@@ -3524,7 +3477,6 @@ status_t Parcel::growData(size_t len)
     return (newSize <= mDataSize)
             ? (status_t) NO_MEMORY
             : continueWrite(std::max(newSize, (size_t) 128));
-#endif
 }
 
 static uint8_t* reallocZeroFree(uint8_t* data, size_t oldCapacity, size_t newCapacity, bool zero) {
@@ -3536,11 +3488,10 @@ static uint8_t* reallocZeroFree(uint8_t* data, size_t oldCapacity, size_t newCap
         return nullptr;
     }
 
+    memcpy(newData, data, std::min(oldCapacity, newCapacity));
 #ifdef YASVARA_BINDER_RUST_CORE
-    yasvara_binder_copy_bytes(newData, data, std::min(oldCapacity, newCapacity));
     yasvara_binder_zero_memory(data, oldCapacity);
 #else
-    memcpy(newData, data, std::min(oldCapacity, newCapacity));
     zeroMemory(data, oldCapacity);
 #endif
     free(data);
@@ -3696,11 +3647,7 @@ status_t Parcel::continueWrite(size_t desired)
         }
 
         if (mData) {
-#ifdef YASVARA_BINDER_RUST_CORE
-            yasvara_binder_copy_bytes(data, mData, mDataSize < desired ? mDataSize : desired);
-#else
             memcpy(data, mData, mDataSize < desired ? mDataSize : desired);
-#endif
         }
 #ifdef BINDER_WITH_KERNEL_IPC
         if (objects && kernelFields && kernelFields->mObjects) {

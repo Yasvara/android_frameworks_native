@@ -1293,4 +1293,49 @@ TEST_F(ResamplerTest, PredictionInvalidatedWhenPointerMoves) {
     EXPECT_NE(fourthEvent.getX(0), 12.0f);
 }
 
+/**
+ * Verifies that zero-latency, zero-prediction configuration (`resampleLatency = 0`,
+ * `maxPrediction = 0`) eliminates backward phase-slip latency and suppresses extrapolation
+ * overshoot when `futureSample == nullptr`, delivering the raw latest hardware sample untouched.
+ */
+TEST_F(ResamplerTest, ZeroLatencyZeroPredictionNoExtrapolationOvershoot) {
+    const InputMessage initialMsg =
+            InputSample{0ms, {{.id = 0, .x = 0.0f, .y = 0.0f, .isResampled = false}}};
+    LegacyResampler resampler{initialMsg, 0us, 0us};
+    EXPECT_EQ(resampler.getResampleLatency(), 0ns);
+
+    MotionEvent moveEvent =
+            InputStream{{InputSample{4ms, {{.id = 0, .x = 10.0f, .y = 20.0f, .isResampled = false}}},
+                         InputSample{8ms,
+                                     {{.id = 0, .x = 20.0f, .y = 40.0f, .isResampled = false}}}},
+                        AMOTION_EVENT_ACTION_MOVE};
+    const MotionEvent originalMoveEvent = moveEvent;
+
+    // Frame arrives at 10ms (2ms after last 240Hz sample, no future sample yet):
+    // must NOT extrapolate past (20, 40) and must leave MotionEvent unmodified.
+    resampler.resampleMotionEvent(10ms, moveEvent, nullptr);
+    assertMotionEventIsNotResampled(originalMoveEvent, moveEvent);
+    EXPECT_EQ(moveEvent.getEventTime(), std::chrono::nanoseconds{8ms}.count());
+    EXPECT_FLOAT_EQ(moveEvent.getX(/*pointerIndex=*/0), 20.0f);
+    EXPECT_FLOAT_EQ(moveEvent.getY(/*pointerIndex=*/0), 40.0f);
+
+    // When a future sample arrives after frameTime (12ms > 10ms), zero-latency resampler
+    // interpolates strictly between [past=8ms, future=12ms] at exact frameTime=10ms (alpha=0.5).
+    MotionEvent interpEvent =
+            InputStream{{InputSample{8ms,
+                                     {{.id = 0, .x = 20.0f, .y = 40.0f, .isResampled = false}}}},
+                        AMOTION_EVENT_ACTION_MOVE};
+    const MotionEvent originalInterpEvent = interpEvent;
+    const InputMessage futureSample =
+            InputSample{12ms, {{.id = 0, .x = 30.0f, .y = 60.0f, .isResampled = false}}};
+
+    resampler.resampleMotionEvent(10ms, interpEvent, &futureSample);
+    assertMotionEventIsResampledAndCoordsNear(originalInterpEvent, interpEvent,
+                                              {Pointer{.id = 0,
+                                                       .x = 25.0f,
+                                                       .y = 50.0f,
+                                                       .isResampled = true}});
+    EXPECT_EQ(interpEvent.getEventTime(), std::chrono::nanoseconds{10ms}.count());
+}
+
 } // namespace android

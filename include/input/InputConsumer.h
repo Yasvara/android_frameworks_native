@@ -143,6 +143,8 @@ public:
 private:
     // True if touch resampling is enabled.
     const bool mResampleTouch;
+    const nsecs_t mResampleLatency;
+    const nsecs_t mResampleMaxPrediction;
 
     std::unique_ptr<InputChannel> mChannel;
 

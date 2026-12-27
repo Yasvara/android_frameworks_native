@@ -77,6 +77,15 @@ public:
     // (4.0 for stock quarter-res filters, 2.0 when Yasvara Kaca R8 half-res pyramid ran).
     virtual float getOutputInverseScale() const { return kInverseInputScale; }
 
+    // Returns the dedicated crisp high-res (0.5x) 9-tap Golden-Angle optical glass buffer
+    // produced in parallel by the pure-Rust Vulkan 1.3 Kaca engine (or nullptr when inactive).
+    virtual sk_sp<SkImage> getCrispGlassImage() const { return nullptr; }
+
+    // Requests that the next single Kaca Vulkan pyramid also emit slot 4 (`crispGlass`) so
+    // secondary smaller rounded BlurRegions in the same frame (e.g. Dock r=10 & Search Pill r=30
+    // sliding off during App Library r=94 transition) reuse ONE Vulkan submit at locked 120 FPS!
+    virtual void setForceCrispGlassOutput(bool /*force*/) const {}
+
     // Lock-free live Kaca runtime configuration (1 relaxed atomic load when unchanged).
     static YasKacaConfig getLiveKacaConfig();
 

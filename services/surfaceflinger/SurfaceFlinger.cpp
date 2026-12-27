@@ -6144,6 +6144,10 @@ TransactionHandler::TransactionReadiness SurfaceFlinger::transactionReadyBufferC
     using TransactionReadiness = TransactionHandler::TransactionReadiness;
     auto ready = TransactionReadiness::Ready;
     std::vector<int32_t> layersWithUnsignaledFences;
+    const auto* pacesetterTarget = mScheduler->pacesetterFrameTarget();
+    const bool hasExpectedPresent = pacesetterTarget != nullptr;
+    const nsecs_t expectedPresentTimeNs =
+            hasExpectedPresent ? pacesetterTarget->expectedPresentTime().ns() : 0;
 
     flushState.transaction->traverseStatesWithBuffersWhileTrue(
             [&](const ResolvedComposerState& resolvedState) FTL_FAKE_GUARD(
@@ -6229,11 +6233,22 @@ TransactionHandler::TransactionReadiness SurfaceFlinger::transactionReadyBufferC
                 }
 
                 // If backpressure is enabled and we already have a buffer to commit, keep
-                // the transaction in the queue.
+                // the transaction in the queue. For explicit desiredPresentTime frames that
+                // are only slightly overdue (<= 40ms, e.g. frame-gen cadence jitter), also
+                // hold back the second transaction so two frames never collide onto the same
+                // VSync (a_dt = 0ms), while still letting severely stale video frames drop
+                // to maintain A/V sync.
                 const bool hasPendingBuffer =
                         flushState.bufferLayersReadyToPresent.contains(s.surface.get());
+                const nsecs_t explicitLateNs = hasExpectedPresent
+                        ? (expectedPresentTimeNs - transaction.desiredPresentTime)
+                        : -1;
+                const bool recentExplicitTimestamp = !transaction.isAutoTimestamp &&
+                        transaction.desiredPresentTime > 0 && hasExpectedPresent &&
+                        explicitLateNs >= 0 &&
+                        explicitLateNs <= std::chrono::nanoseconds(40ms).count();
                 if (layer->backpressureEnabled() && hasPendingBuffer &&
-                    transaction.isAutoTimestamp) {
+                    (transaction.isAutoTimestamp || recentExplicitTimestamp)) {
                     SFTRACE_FORMAT("hasPendingBuffer %s", layer->name.c_str());
                     ready = TransactionReadiness::NotReady;
                     return TraverseBuffersReturnValues::STOP_TRAVERSAL;

@@ -353,9 +353,10 @@ private:
     sp<Fence> mLastDrawFence;
     std::unique_ptr<BlurFilter> mBlurFilter = nullptr;
 
-    // Kaca-RT static-backdrop zero-pass blur cache.
+    // Kaca-RT static-backdrop zero-pass blur cache (dual-output: full pyramid + crisp optical glass).
     YasBackdropCacheState mBackdropBlurCacheState{};
     sk_sp<SkImage> mCachedBackdropBlurImage;
+    sk_sp<SkImage> mCachedCrispGlassImage;
     uint64_t mBackdropSkipDrawFrames = 0;
 
     // Mutex guarding rendering operations, so that internal state related to

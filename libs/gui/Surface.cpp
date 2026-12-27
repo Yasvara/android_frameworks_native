@@ -63,6 +63,9 @@
 #include <gui/BufferItem.h>
 
 #include <com_android_graphics_libgui_flags.h>
+#ifdef YASVARA_GUI_RUST_CORE
+#include <yasvara_gui_core.h>
+#endif
 
 namespace android {
 
@@ -3305,6 +3308,18 @@ static status_t copyBlt(
     Region::const_iterator tail(reg.end());
     if (head != tail && src_bits && dst_bits) {
         const size_t bpp = bytesPerPixel(src->format);
+#ifdef YASVARA_GUI_RUST_CORE
+        static_assert(sizeof(Rect) == sizeof(YasvaraGuiRect) &&
+                              offsetof(Rect, left) == offsetof(YasvaraGuiRect, left) &&
+                              offsetof(Rect, top) == offsetof(YasvaraGuiRect, top) &&
+                              offsetof(Rect, right) == offsetof(YasvaraGuiRect, right) &&
+                              offsetof(Rect, bottom) == offsetof(YasvaraGuiRect, bottom),
+                      "Rect and YasvaraGuiRect layout mismatch");
+        yasvara_gui_copy_blt_rects(dst_bits, src_bits, static_cast<uint32_t>(dst->stride),
+                                   static_cast<uint32_t>(src->stride), bpp,
+                                   reinterpret_cast<const YasvaraGuiRect*>(head),
+                                   static_cast<size_t>(tail - head));
+#else
         const size_t dbpr = static_cast<uint32_t>(dst->stride) * bpp;
         const size_t sbpr = static_cast<uint32_t>(src->stride) * bpp;
 
@@ -3327,6 +3342,7 @@ static status_t copyBlt(
                 s += sbpr;
             } while (--h > 0);
         }
+#endif
     }
 
     if (src_bits)

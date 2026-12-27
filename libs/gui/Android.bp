@@ -564,6 +564,7 @@ cc_defaults {
     cflags: [
         "-Wall",
         "-Werror",
+        "-DYASVARA_GUI_RUST_CORE",
     ],
 
     cppflags: [
@@ -603,6 +604,7 @@ cc_defaults {
 
     static_libs: [
         "libbinderthreadstateutils",
+        "libyasvara_gui_core",
     ],
 
     header_libs: [

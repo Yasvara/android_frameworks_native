@@ -21,6 +21,9 @@
 #include <math/mat4.h>
 #include <system/window.h>
 #include <utils/Log.h>
+#ifdef YASVARA_GUI_RUST_CORE
+#include <yasvara_gui_core.h>
+#endif
 
 namespace android {
 
@@ -34,6 +37,13 @@ void GLConsumer::computeTransformMatrix(float outTransform[16],
 void GLConsumer::computeTransformMatrix(float outTransform[16], float bufferWidth,
                                         float bufferHeight, PixelFormat pixelFormat,
                                         const Rect& cropRect, uint32_t transform, bool filtering) {
+#ifdef YASVARA_GUI_RUST_CORE
+    yasvara_gui_compute_transform_matrix(outTransform, bufferWidth, bufferHeight,
+                                         static_cast<int32_t>(pixelFormat), cropRect.left,
+                                         cropRect.top, cropRect.right, cropRect.bottom, transform,
+                                         filtering);
+    return;
+#else
     // Transform matrices
     static const mat4 mtxFlipH(
         -1, 0, 0, 0,
@@ -125,6 +135,7 @@ void GLConsumer::computeTransformMatrix(float outTransform[16], float bufferWidt
     xform = mtxFlipV * xform;
 
     memcpy(outTransform, xform.asArray(), sizeof(xform));
+#endif
 }
 
 }; // namespace android

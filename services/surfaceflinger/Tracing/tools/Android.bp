@@ -38,6 +38,7 @@ cc_binary {
     ],
     static_libs: [
         "libgtest",
+        "libsurfaceflinger_rs",
     ],
     header_libs: [
         "libsurfaceflinger_mocks_headers",

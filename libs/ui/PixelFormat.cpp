@@ -24,9 +24,6 @@ namespace android {
 // ----------------------------------------------------------------------------
 
 uint32_t bytesPerPixel(PixelFormat format) {
-#ifdef YASVARA_UI_RUST_CORE
-    return static_cast<uint32_t>(yasvara_ui_bytes_per_pixel(static_cast<int32_t>(format)));
-#else
     switch (format) {
         case PIXEL_FORMAT_RGBA_FP16:
             return 8;
@@ -48,7 +45,6 @@ uint32_t bytesPerPixel(PixelFormat format) {
     }
 
     return 0;
-#endif
 }
 
 

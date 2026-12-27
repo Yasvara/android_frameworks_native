@@ -369,6 +369,8 @@ void KawaseBlurDualFilterV2::clearPreallocatedBuffers(SkiaGpuContext* context) {
         }
         mUnprotectedAuxTexture.reset();
         mKacaUnprotectedAuxTexture.reset();
+        mKacaUnprotectedCrispTexture.reset();
+        mLastCrispGlassImage.reset();
         mUnprotectedDisplaySize = ui::Size();
         mKacaUnprotectedDisplaySize = ui::Size();
         mPrimaryOutputPinned = false;
@@ -450,15 +452,23 @@ void KawaseBlurDualFilterV2::ensureKacaPreallocatedLocked(SkiaGpuContext* contex
             mVkBlur->invalidateSlotCache();
         }
         mKacaUnprotectedAuxTexture.reset();
+        mKacaUnprotectedCrispTexture.reset();
+        mLastCrispGlassImage.reset();
         if (mPinnedOutputWasKaca) {
             mPrimaryOutputPinned = false;
         }
     }
     int32_t w = size.width;
     int32_t h = size.height;
+    int32_t l1W = 1;
+    int32_t l1H = 1;
     for (int i = 0; i < kMaxDownscaleSurfaces; i++) {
         w = std::max(1, (w + 1) >> 1);
         h = std::max(1, (h + 1) >> 1);
+        if (i == 0) {
+            l1W = w;
+            l1H = h;
+        }
         sp<GraphicBuffer> buffer = sp<GraphicBuffer>::make(w, h, PIXEL_FORMAT_RGBA_8888, 1,
                                                            usageFlags, "YasvaraKacaDualFilter");
         LOG_THREAD_STATE_AND_CRASH_IF(buffer->initCheck() != OK,
@@ -468,6 +478,10 @@ void KawaseBlurDualFilterV2::ensureKacaPreallocatedLocked(SkiaGpuContext* contex
                 context->makeBackendTexture(buffer->toAHardwareBuffer(), true);
         texturesRef[i] = std::make_shared<AutoBackendTexture::LocalRef>(std::move(backendTexture),
                                                                         mTextureCleanupMgr);
+    }
+    if (!isProtected) {
+        mKacaUnprotectedCrispTexture =
+                allocAuxTextureLocked(context, l1W, l1H, "YasvaraKacaCrispGlass");
     }
 }
 
@@ -494,8 +508,23 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateKacaTemporaryImage(
     const bool isProtected = context->supportsProtectedContent();
     const bool usesPreallocated = supportsPreallocatedBlurBuffers(context);
 
-    // Downsample surfaces[0..3] map to L=1 (0.5x), L=2 (0.25x), L=3 (0.125x), L=4 (0.0625x).
-    sk_sp<SkSurface> downSurfs[kMaxDownscaleSurfaces];
+    // Downsample surfaces[0..3] map to L=1 (0.5x), L=2 (0.25x), L=3 (0.125x), L=4 (0.0625x),
+    // and slot 4 (`downSurfs[4]`) holds the dedicated crisp 9-tap Golden-Angle optical glass
+    // surface (0.5x) for Control Center (40..80 px) OR when SkiaRenderEngine requests single-submit
+    // multi-radius reuse (`mForceCrispGlassOutput`, e.g. Dock r=10 + Search Pill r=30 sharing the
+    // single r=94 App Library Vulkan pyramid at locked 120 FPS!).
+    const bool forcedCrisp = mForceCrispGlassOutput;
+    mForceCrispGlassOutput = false;
+    const bool wantCrispGlass = usesPreallocated && !isProtected &&
+            cfg.gpu_tier != YAS_KACA_TIER_LOW &&
+            (forcedCrisp || (blurRadius >= 40 && blurRadius <= 80)) &&
+            (cfg.surface_archetype == YAS_KACA_IOS27_GLASS ||
+             cfg.surface_archetype == YAS_KACA_LIQUID_GLASS_REGULAR ||
+             cfg.surface_archetype == YAS_KACA_LIQUID_GLASS_CLEAR ||
+             cfg.surface_archetype == YAS_KACA_PRISMATIC_CROWN);
+    sk_sp<SkSurface> downSurfs[YAS_KACA_VK_MAX_SLOTS];
+    uint32_t activeSlotCount = maxNeededLevel;
+    mLastCrispGlassImage.reset();
     if (usesPreallocated) {
         std::lock_guard<std::mutex> lock(mRenderingMutex);
         const ui::Size reqSize = display.physicalDisplay.isEmpty()
@@ -503,8 +532,16 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateKacaTemporaryImage(
                 : display.physicalDisplay.getSize();
         ensureKacaPreallocatedLocked(context, reqSize);
         auto& texRef = isProtected ? mKacaProtectedTextures : mKacaUnprotectedTextures;
-        for (uint32_t i = 0; i < maxNeededLevel; ++i) {
+        const uint32_t fetchCount = wantCrispGlass ? kMaxDownscaleSurfaces : maxNeededLevel;
+        for (uint32_t i = 0; i < fetchCount; ++i) {
             downSurfs[i] = texRef[i]->getOrCreateSurface(display.outputDataspace);
+        }
+        if (wantCrispGlass && mKacaUnprotectedCrispTexture) {
+            downSurfs[YAS_KACA_VK_CRISP_SLOT] =
+                    mKacaUnprotectedCrispTexture->getOrCreateSurface(display.outputDataspace);
+            if (downSurfs[YAS_KACA_VK_CRISP_SLOT]) {
+                activeSlotCount = YAS_KACA_VK_MAX_SLOTS;
+            }
         }
     } else {
         for (uint32_t i = 0; i < maxNeededLevel; ++i) {
@@ -516,10 +553,12 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateKacaTemporaryImage(
         }
     }
 
-    // Stage 2 re-vk fast path: Rust-planned direct Vulkan 1.3 fullscreen-triangle Dual-Kawase
+    // Pure-Rust Kaca Direct Vulkan 1.3 dual-output blur + crisp optical glass fast path:
+    // plans AND records all fullscreen-triangle passes inside `libyasvara_kaca_rs`!
     if (usesPreallocated && !isProtected && mVkBlur && VkKawaseBlur::isEnabled() &&
         context->getBackend_onlyUseForCriticalWorkarounds() == RenderEngine::SkiaBackend::Ganesh) {
-        YasVkBlurKacaQuery vkq = {};
+        const bool emitCrisp = (activeSlotCount == YAS_KACA_VK_MAX_SLOTS);
+        YasKacaVkQuery vkq = {};
         vkq.src_w = srcW;
         vkq.src_h = srcH;
         vkq.blur_rect_left = blurRect.fLeft;
@@ -529,16 +568,22 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateKacaTemporaryImage(
         vkq.offset_low = plan.offset_low;
         vkq.offset_high = plan.offset_high;
         vkq.octave_blend_weight = plan.octave_blend_weight;
+        vkq.want_crisp_glass = emitCrisp ? 1u : 0u;
+        // Multi-radius transition reuse (`forcedCrisp`): lighter 1.55 px disk keeps sliding Dock
+        // clear & crisp while Control Center uses full 2.25 px Golden-Angle bokeh.
+        vkq.crisp_step_px = forcedCrisp ? 1.55f : 2.25f;
         for (int i = 0; i < kMaxDownscaleSurfaces; ++i) {
             vkq.level_width[i] = plan.level_width[i];
             vkq.level_height[i] = plan.level_height[i];
             vkq.level_clamp_max_x[i] = plan.level_clamp_max_x[i];
             vkq.level_clamp_max_y[i] = plan.level_clamp_max_y[i];
         }
-        YasVkBlurPlan vkPlan = {};
-        yasvara_vk_blur_plan_kaca(&vkq, &vkPlan);
-        if (sk_sp<SkImage> vkOut = mVkBlur->execute(context, input, downSurfs, maxNeededLevel,
-                                                    vkPlan)) {
+        YasKacaVkPlan vkPlan = {};
+        yasvara_kaca_plan_vk_pyramid(&vkq, &vkPlan);
+        sk_sp<SkImage> crispImg;
+        if (sk_sp<SkImage> vkOut = mVkBlur->executeKacaRust(context, input, downSurfs,
+                                                            activeSlotCount, vkPlan, &crispImg)) {
+            mLastCrispGlassImage = std::move(crispImg);
             return vkOut;
         }
     }
@@ -722,6 +767,7 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
     }
     mLastOutputInvScale = kInverseInputScale;
     mLastOutputWasKaca = false;
+    mLastCrispGlassImage.reset();
 
     const FilterParams params = calculateFilterParams(blurRadius);
     const int filterPasses = params.passes;

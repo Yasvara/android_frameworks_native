@@ -173,13 +173,6 @@ int16_t Stability::getRepr(IBinder* binder) {
 }
 
 bool Stability::check(int16_t provided, Level required) {
-#ifdef YASVARA_BINDER_RUST_CORE
-    if (provided != UNDECLARED && !yasvara_binder_stability_is_declared(provided)) {
-        ALOGE("Unknown stability when checking interface stability %d.", provided);
-        return false;
-    }
-    return yasvara_binder_stability_check(provided, static_cast<int16_t>(required));
-#else
     bool stable = (provided & required) == required;
 
     if (provided != UNDECLARED && !isDeclaredLevel(provided)) {
@@ -189,7 +182,6 @@ bool Stability::check(int16_t provided, Level required) {
     }
 
     return stable;
-#endif
 }
 
 bool Stability::isDeclaredLevel(int32_t stability) {

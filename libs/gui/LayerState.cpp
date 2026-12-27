@@ -197,7 +197,7 @@ status_t layer_state_t::write(Parcel& output) const
     SAFE_PARCEL(output.writeBool, dimmingEnabled);
 
     SAFE_PARCEL(output.writeUint32, blurRegions.size());
-    for (auto region : blurRegions) {
+    for (const auto& region : blurRegions) {
         SAFE_PARCEL(output.writeUint32, region.blurRadius);
         SAFE_PARCEL(output.writeFloat, region.cornerRadiusTLX);
         SAFE_PARCEL(output.writeFloat, region.cornerRadiusTLY);
@@ -395,6 +395,9 @@ status_t layer_state_t::read(const Parcel& input)
     uint32_t numRegions = 0;
     SAFE_PARCEL(input.readUint32, &numRegions);
     blurRegions.clear();
+    if (numRegions > 0 && numRegions <= 64) {
+        blurRegions.reserve(numRegions);
+    }
     for (uint32_t i = 0; i < numRegions; i++) {
         BlurRegion region;
         SAFE_PARCEL(input.readUint32, &region.blurRadius);
@@ -412,7 +415,7 @@ status_t layer_state_t::read(const Parcel& input)
         SAFE_PARCEL(input.readInt32, &region.right);
         SAFE_PARCEL(input.readInt32, &region.bottom);
         SAFE_PARCEL(input.readByteVector, &region.pathData);
-        blurRegions.push_back(region);
+        blurRegions.push_back(std::move(region));
     }
 
     SAFE_PARCEL(input.read, stretchEffect);

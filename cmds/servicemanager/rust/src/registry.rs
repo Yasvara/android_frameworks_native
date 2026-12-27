@@ -484,8 +484,13 @@ impl<A: AccessControl, B: BinderOps, V: VintfOps> ServiceManagerCore<A, B, V> {
         };
 
         let mut out = Vec::with_capacity(all_instances.len());
+        let mut full = String::with_capacity(interface.len() + 1 + 32);
+        full.push_str(interface);
+        full.push('/');
+        let prefix_len = full.len();
         for instance in &all_instances {
-            let full = format!("{interface}/{instance}");
+            full.truncate(prefix_len);
+            full.push_str(instance);
             if self.can_find_service(&ctx, &full).is_ok() {
                 out.push(instance.clone());
             }

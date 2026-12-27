@@ -162,7 +162,30 @@ pub unsafe extern "C" fn yasvara_binder_count_objects_in_range(
         .saturating_sub(flat_obj_size as u64);
 
     let mut count = 0usize;
-    for &pos in objs {
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let lo_v = unsafe { vdupq_n_u64(off_u64) };
+        let hi_v = unsafe { vdupq_n_u64(max_pos) };
+        let mut acc = unsafe { vdupq_n_u64(0) };
+        while i + 4 <= objects_size {
+            // SAFETY: `i + 4 <= objects_size` verified above.
+            unsafe {
+                let v0 = vld1q_u64(objects.add(i));
+                let v1 = vld1q_u64(objects.add(i + 2));
+                let m0 = vandq_u64(vcgeq_u64(v0, lo_v), vcleq_u64(v0, hi_v));
+                let m1 = vandq_u64(vcgeq_u64(v1, lo_v), vcleq_u64(v1, hi_v));
+                acc = vsubq_u64(acc, m0);
+                acc = vsubq_u64(acc, m1);
+            }
+            i += 4;
+        }
+        count += unsafe { (vgetq_lane_u64::<0>(acc) + vgetq_lane_u64::<1>(acc)) as usize };
+    }
+
+    for &pos in &objs[i..] {
         if pos >= off_u64 && pos <= max_pos {
             count += 1;
         }
@@ -327,7 +350,13 @@ pub unsafe extern "C" fn yasvara_binder_zero_memory(dst: *mut u8, len: usize) {
         unsafe { ptr::write_volatile(dst.add(i), 0) };
         i += 1;
     }
+    core::hint::black_box(dst);
     compiler_fence(Ordering::SeqCst);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: compiler-only memory barrier preventing DSE of NEON zero stores (no HW stall).
+    unsafe {
+        core::arch::asm!("/* {0} */", in(reg) dst, options(nostack, preserves_flags));
+    }
 }
 
 /// Packs 12-byte kernel `Parcel::writeInterfaceToken` header in one shot.

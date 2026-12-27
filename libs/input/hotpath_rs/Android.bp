@@ -13,6 +13,7 @@ cc_library_headers {
 
 rust_ffi_static {
     name: "libinput_hotpath_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     host_supported: true,
     crate_name: "input_hotpath_rs",
     edition: "2024",

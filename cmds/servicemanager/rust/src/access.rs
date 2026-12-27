@@ -110,16 +110,35 @@ pub mod android_selinux {
         buf: *mut c_char,
         len: usize,
     ) -> c_int {
+        use std::fmt::Write as _;
         if data.is_null() || buf.is_null() || len == 0 {
             return 0;
         }
+        struct StackFmt<'a> {
+            dst: &'a mut [u8],
+            pos: usize,
+        }
+        impl std::fmt::Write for StackFmt<'_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let avail = self.dst.len().saturating_sub(self.pos);
+                let n = s.len().min(avail);
+                if n > 0 {
+                    self.dst[self.pos..self.pos + n].copy_from_slice(&s.as_bytes()[..n]);
+                    self.pos += n;
+                }
+                Ok(())
+            }
+        }
         let ad = &*(data as *const AuditCallbackData<'_>);
         let name_str = ad.tname.to_str().unwrap_or("<invalid>");
-        let formatted = format!("pid={} uid={} name={}\0", ad.debug_pid, ad.uid, name_str);
-        let bytes = formatted.as_bytes();
-        let copy_len = bytes.len().min(len);
-        ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, buf, copy_len);
-        *buf.add(len - 1) = 0;
+        let out = std::slice::from_raw_parts_mut(buf as *mut u8, len);
+        let max_text = len.saturating_sub(1);
+        let mut w = StackFmt {
+            dst: &mut out[..max_text],
+            pos: 0,
+        };
+        let _ = write!(w, "pid={} uid={} name={}", ad.debug_pid, ad.uid, name_str);
+        out[w.pos] = 0;
         0
     }
 

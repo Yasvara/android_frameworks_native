@@ -314,7 +314,6 @@ cc_library {
 
     static_libs: [
         "libPlatformProperties",
-        "libinput_hotpath_rs",
         "libkernelconfigs",
         "libtflite_static",
         "libui-types",
@@ -323,6 +322,7 @@ cc_library {
     whole_static_libs: [
         "com.android.input.flags-aconfig-cc",
         "iinputflinger_aidl_lib_static",
+        "libinput_hotpath_rs",
         "libinput_rust_ffi",
         "libstatslog_libinput_bundled",
     ],

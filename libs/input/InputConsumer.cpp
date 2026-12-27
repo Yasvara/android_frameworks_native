@@ -148,9 +148,9 @@ void initializeTouchModeEvent(TouchModeEvent& event, const InputMessage& msg) {
 // Nanoseconds per milliseconds.
 constexpr nsecs_t NANOS_PER_MS = 1000000;
 
-// Latency added during resampling.  A few milliseconds doesn't hurt much but
-// reduces the impact of mispredicted touch positions.
-const std::chrono::duration RESAMPLE_LATENCY = 2000us;
+// Default latency added during resampling (microseconds). Overridable via
+// `debug.input.resample_latency_us` (set to 0 on Unified 1:1 240 Hz pipeline).
+constexpr int64_t DEFAULT_RESAMPLE_LATENCY_US = 2000;
 
 // Minimum time difference between consecutive samples before attempting to resample.
 const nsecs_t RESAMPLE_MIN_DELTA = 500 * 1000;
@@ -159,9 +159,22 @@ const nsecs_t RESAMPLE_MIN_DELTA = 500 * 1000;
 // by extrapolation.
 const nsecs_t RESAMPLE_MAX_DELTA = 20 * NANOS_PER_MS;
 
-// Maximum time to predict forward from the last known state, to avoid predicting too
-// far into the future.  This time is further bounded by 50% of the last time delta.
-const nsecs_t RESAMPLE_MAX_PREDICTION = 4 * NANOS_PER_MS;
+// Default maximum time to predict forward from the last known state (microseconds).
+// Overridable via `debug.input.resample_max_prediction_us` (set to 0 to disable extrapolation).
+constexpr int64_t DEFAULT_RESAMPLE_MAX_PREDICTION_US = 4000;
+
+nsecs_t readResampleLatencyNs() {
+    const int64_t us = android::base::GetIntProperty<int64_t>("debug.input.resample_latency_us",
+                                                              DEFAULT_RESAMPLE_LATENCY_US);
+    return std::max<int64_t>(0, us) * 1000LL;
+}
+
+nsecs_t readResampleMaxPredictionNs() {
+    const int64_t us =
+            android::base::GetIntProperty<int64_t>("debug.input.resample_max_prediction_us",
+                                                   DEFAULT_RESAMPLE_MAX_PREDICTION_US);
+    return std::max<int64_t>(0, us) * 1000LL;
+}
 
 /**
  * System property for enabling / disabling touch resampling.
@@ -209,6 +222,8 @@ using android::base::StringPrintf;
 
 InputConsumer::InputConsumer(std::unique_ptr<InputChannel> channel, bool enableTouchResampling)
       : mResampleTouch(enableTouchResampling),
+        mResampleLatency(readResampleLatencyNs()),
+        mResampleMaxPrediction(readResampleMaxPredictionNs()),
         mChannel(std::move(channel)),
         mProcessingTraceTag(StringPrintf("InputConsumer processing on %s (%p)",
                                          mChannel->getName().c_str(), this)),
@@ -242,7 +257,7 @@ InputConsumer::ConsumeResult InputConsumer::consume(InputEventFactoryInterface* 
 
     nsecs_t resampleLatency = 0;
     if (mResampleTouch) {
-        resampleLatency = std::chrono::nanoseconds(RESAMPLE_LATENCY).count();
+        resampleLatency = mResampleLatency;
     }
     mJankTracker.onNewFrame(frameTime - resampleLatency);
 
@@ -475,7 +490,7 @@ status_t InputConsumer::consumeBatch(InputEventFactoryInterface* factory, nsecs_
             }
         }
         if (mResampleTouch && !highRateNoResample) {
-            sampleTime -= std::chrono::nanoseconds(RESAMPLE_LATENCY).count();
+            sampleTime -= mResampleLatency;
         }
         ssize_t split = findSampleNoLaterThan(batch, sampleTime);
         if (split < 0) {
@@ -682,6 +697,9 @@ void InputConsumer::resampleTouchState(nsecs_t sampleTime, MotionEvent* event,
         future.initializeFrom(*next);
         other = &future;
         isFuture = true;
+    } else if (mResampleMaxPrediction <= 0) {
+        ALOGD_IF(debugResampling(), "Not resampled, extrapolation disabled (maxPrediction=0).");
+        return;
     } else if (touchState.historySize >= 2) {
         other = touchState.getHistory(1);
         isFuture = false;
@@ -694,7 +712,7 @@ void InputConsumer::resampleTouchState(nsecs_t sampleTime, MotionEvent* event,
     float alpha = 0.0f;
     if (!input_rs_compute_resample_alpha(current->eventTime, other->eventTime, sampleTime, isFuture,
                                          RESAMPLE_MIN_DELTA, RESAMPLE_MAX_DELTA,
-                                         RESAMPLE_MAX_PREDICTION, &clampedSampleTime, &alpha)) {
+                                         mResampleMaxPrediction, &clampedSampleTime, &alpha)) {
         ALOGD_IF(debugResampling(), "Not resampled, time delta out of bounds or identical.");
         return;
     }

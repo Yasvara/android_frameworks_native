@@ -57,13 +57,26 @@ bool debugResampling() {
 
 using std::chrono::nanoseconds;
 
-constexpr std::chrono::microseconds RESAMPLE_LATENCY{2000};
+constexpr std::chrono::microseconds DEFAULT_RESAMPLE_LATENCY{2000};
 
 constexpr std::chrono::microseconds RESAMPLE_MIN_DELTA{500};
 
 constexpr std::chrono::milliseconds RESAMPLE_MAX_DELTA{20};
 
-constexpr std::chrono::milliseconds RESAMPLE_MAX_PREDICTION{4};
+constexpr std::chrono::microseconds DEFAULT_RESAMPLE_MAX_PREDICTION{4000};
+
+nanoseconds readResampleLatency() {
+    const int64_t us = android::base::GetIntProperty<int64_t>("debug.input.resample_latency_us",
+                                                              DEFAULT_RESAMPLE_LATENCY.count());
+    return std::chrono::microseconds{std::max<int64_t>(0, us)};
+}
+
+nanoseconds readResampleMaxPrediction() {
+    const int64_t us =
+            android::base::GetIntProperty<int64_t>("debug.input.resample_max_prediction_us",
+                                                   DEFAULT_RESAMPLE_MAX_PREDICTION.count());
+    return std::chrono::microseconds{std::max<int64_t>(0, us)};
+}
 
 bool canResampleTool(ToolType toolType) {
     return toolType == ToolType::FINGER || toolType == ToolType::MOUSE ||
@@ -129,7 +142,13 @@ std::ostream& operator<<(std::ostream& os, const PointerCoords& pointerCoords) {
 
 } // namespace
 
-LegacyResampler::LegacyResampler(const InputMessage& initialMsg) {
+LegacyResampler::LegacyResampler(const InputMessage& initialMsg)
+      : LegacyResampler(initialMsg, readResampleLatency(), readResampleMaxPrediction()) {}
+
+LegacyResampler::LegacyResampler(const InputMessage& initialMsg, nanoseconds resampleLatency,
+                                 nanoseconds maxPrediction)
+      : mResampleLatency(std::max(nanoseconds::zero(), resampleLatency)),
+        mResampleMaxPrediction(std::max(nanoseconds::zero(), maxPrediction)) {
     mLatestSamples.pushBack(messageToSample(initialMsg));
 }
 
@@ -319,6 +338,11 @@ bool LegacyResampler::canExtrapolate() const {
 
 std::optional<LegacyResampler::Sample> LegacyResampler::attemptExtrapolation(
         nanoseconds resampleTime) const {
+    if (mResampleMaxPrediction <= nanoseconds::zero()) {
+        LOG_IF(INFO, debugResampling())
+                << "Not resampled. Extrapolation disabled (maxPrediction=0).";
+        return std::nullopt;
+    }
     if (!canExtrapolate()) {
         return std::nullopt;
     }
@@ -332,7 +356,7 @@ std::optional<LegacyResampler::Sample> LegacyResampler::attemptExtrapolation(
     // The farthest future time to which we can extrapolate. If the given resampleTime exceeds this,
     // we use this value as the resample time target.
     const nanoseconds farthestPrediction =
-            presentSample.eventTime + std::min<nanoseconds>(delta / 2, RESAMPLE_MAX_PREDICTION);
+            presentSample.eventTime + std::min<nanoseconds>(delta / 2, mResampleMaxPrediction);
     const nanoseconds newResampleTime =
             (resampleTime > farthestPrediction) ? (farthestPrediction) : (resampleTime);
     LOG_IF(INFO, debugResampling() && newResampleTime == farthestPrediction)
@@ -375,7 +399,7 @@ inline void LegacyResampler::addSampleToMotionEvent(const Sample& sample,
 }
 
 nanoseconds LegacyResampler::getResampleLatency() const {
-    return RESAMPLE_LATENCY;
+    return mResampleLatency;
 }
 
 /**
@@ -451,7 +475,7 @@ void LegacyResampler::overwritePointerSamples(MotionEvent& motionEvent, size_t p
 
 void LegacyResampler::resampleWithFrameTime(nanoseconds frameTime, MotionEvent& motionEvent,
                                             const InputMessage* futureSample) {
-    const nanoseconds resampleTime = frameTime - RESAMPLE_LATENCY;
+    const nanoseconds resampleTime = frameTime - mResampleLatency;
 
     if (mPreviousPrediction.has_value()) {
         overwriteMotionEventSamples(motionEvent);

@@ -73,6 +73,8 @@ struct Resampler {
 class LegacyResampler final : public Resampler {
 public:
     explicit LegacyResampler(const InputMessage& initialMsg);
+    LegacyResampler(const InputMessage& initialMsg, std::chrono::nanoseconds resampleLatency,
+                    std::chrono::nanoseconds maxPrediction);
     /**
      * Tries to resample `motionEvent` at `frameTime` by adding a resampled sample at the end of
      * `motionEvent` with eventTime equal to `resampleTime` and pointer coordinates determined by
@@ -220,6 +222,13 @@ private:
             return pointersCoords;
         }
     };
+
+    /**
+     * Configured resample latency (`debug.input.resample_latency_us`, default 2000 us)
+     * and maximum forward extrapolation (`debug.input.resample_max_prediction_us`, default 4000 us).
+     */
+    const std::chrono::nanoseconds mResampleLatency;
+    const std::chrono::nanoseconds mResampleMaxPrediction;
 
     /**
      * Up to two latest samples from MotionEvent. Updated every time resampleMotionEvent is called.
