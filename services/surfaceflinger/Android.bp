@@ -412,6 +412,7 @@ cc_binary {
     ],
 
     logtags: ["surfaceflinger.logtags"],
+    ldflags: ["-Wl,--emit-relocs"],
 }
 
 subdirs = [
