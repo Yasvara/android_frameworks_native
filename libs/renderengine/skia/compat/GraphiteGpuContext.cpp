@@ -50,6 +50,7 @@ static skgpu::graphite::ContextOptions graphiteOptions(
     // Rely on analytic clipping (and the rare potential of atlas-based clipping), and fully avoid
     // the possibility of the massive allocations and pipeline explosion required for MSAA.
     options.fInternalMultisampleCount = skgpu::graphite::SampleCount::k1;
+    options.fRequireOrderedRecordings = true;
     options.fUserDefinedKnownRuntimeEffects = userDefinedKnownRuntimeEffects;
 
     options.fPipelineCallbackContext = callbackHandler;

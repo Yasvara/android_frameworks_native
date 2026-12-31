@@ -293,21 +293,81 @@ skgpu::graphite::PaintOptions BoxShadow(RuntimeEffectManager& effectManager) {
     return paintOptions;
 }
 
-skgpu::graphite::PaintOptions BlurFilterMix(RuntimeEffectManager& effectManager) {
+skgpu::graphite::PaintOptions BlurFilterMix(RuntimeEffectManager& effectManager,
+                                            bool transparent = false) {
     sk_sp<SkRuntimeEffect> mixEffect = effectManager.mKnownEffects[kBlurFilter_MixEffect];
 
     SkColorInfo ci { kRGBA_8888_SkColorType, kPremul_SkAlphaType, nullptr };
     sk_sp<PrecompileShader> img = PrecompileShaders::Image(ImageShaderFlags::kExcludeCubic,
                                                            { &ci, 1 },
                                                            {});
+    sk_sp<PrecompileShader> clampedImg = PrecompileShaders::CoordClamp({ { img } })
+                                                 ->makeWithLocalMatrix(false);
 
     sk_sp<PrecompileShader> mix = PrecompileRuntimeEffects::MakePrecompileShader(
             std::move(mixEffect),
-            { { img }, { img } });
+            { { img, clampedImg }, { img } });
 
     PaintOptions paintOptions;
     paintOptions.setShaders({ std::move(mix) });
     paintOptions.setBlendModes({ SkBlendMode::kSrc, SkBlendMode::kSrcOver });
+    paintOptions.setPaintColorIsOpaque(!transparent);
+    return paintOptions;
+}
+
+skgpu::graphite::PaintOptions SingleChildBlurPass(RuntimeEffectManager& effectManager,
+                                                  KnownEffectId effectId,
+                                                  SkSpan<const SkBlendMode> blendModes,
+                                                  bool includeCoordClamp) {
+    sk_sp<SkRuntimeEffect> effect = effectManager.mKnownEffects[effectId];
+    if (!effect) {
+        return {};
+    }
+
+    SkColorInfo ci { kRGBA_8888_SkColorType, kPremul_SkAlphaType, nullptr };
+    sk_sp<PrecompileShader> img = PrecompileShaders::Image(ImageShaderFlags::kExcludeCubic,
+                                                           { &ci, 1 },
+                                                           {});
+    sk_sp<PrecompileShader> shader;
+    if (includeCoordClamp) {
+        sk_sp<PrecompileShader> clamped = PrecompileShaders::CoordClamp({ { img } })
+                                                  ->makeWithLocalMatrix(false);
+        shader = PrecompileRuntimeEffects::MakePrecompileShader(
+                std::move(effect), { { img, clamped } });
+    } else {
+        shader = PrecompileRuntimeEffects::MakePrecompileShader(
+                std::move(effect), { { img } });
+    }
+
+    PaintOptions paintOptions;
+    paintOptions.setShaders({ std::move(shader) });
+    paintOptions.setBlendModes(blendModes);
+    return paintOptions;
+}
+
+skgpu::graphite::PaintOptions KacaSurfaceComposite(RuntimeEffectManager& effectManager,
+                                                   KnownEffectId effectId,
+                                                   bool transparent) {
+    sk_sp<SkRuntimeEffect> effect = effectManager.mKnownEffects[effectId];
+    if (!effect) {
+        return {};
+    }
+
+    SkColorInfo ciPremul { kRGBA_8888_SkColorType, kPremul_SkAlphaType, nullptr };
+    sk_sp<PrecompileShader> img = PrecompileShaders::Image(ImageShaderFlags::kExcludeCubic,
+                                                           { &ciPremul, 1 },
+                                                           {});
+    sk_sp<PrecompileShader> clampedImg = PrecompileShaders::CoordClamp({ { img } })
+                                                 ->makeWithLocalMatrix(false);
+    // Child 0 = blurredInput (img or CoordClamp(img)); Child 1 = originalInput (img or same as 0).
+    sk_sp<PrecompileShader> glass = PrecompileRuntimeEffects::MakePrecompileShader(
+            std::move(effect),
+            { { img, clampedImg }, { img, clampedImg } });
+
+    PaintOptions paintOptions;
+    paintOptions.setShaders({ std::move(glass) });
+    paintOptions.setBlendModes({ SkBlendMode::kSrc, SkBlendMode::kSrcOver });
+    paintOptions.setPaintColorIsOpaque(!transparent);
     return paintOptions;
 }
 
@@ -784,15 +844,68 @@ PrecompileSettings linear_solid(RuntimeEffectManager& effectManager, KnownEffect
 
 std::vector<PrecompileSettings> chooseBlurPrecompileSettings(RuntimeEffectManager& effectManager) {
     std::vector<PrecompileSettings> settingsList;
+    static const SkBlendMode kSrcOnly[] = { SkBlendMode::kSrc };
+    static const SkBlendMode kSrcAndSrcOver[] = { SkBlendMode::kSrc, SkBlendMode::kSrcOver };
+    static const RenderPassProperties kBlurTargets[] = { kRGBA_1_D, kRGBA_1_D_SRGB };
+
     // Note: reorder these cases to match BlurAlgorithm's definition order as precompilation support
     // for each algorithm is added. Each case should be added explicitly to ensure awareness of
     // potential precompilation gaps when new blurring algorithms are added.
     switch (effectManager.getChosenBlurAlgorithm()) {
         case RenderEngine::BlurAlgorithm::None:
             break;
+        case RenderEngine::BlurAlgorithm::KawaseDualFilterV2:
+            // Stock Dual-Kawase V2 pyramid passes (both direct Image and CoordClamp prealloc paths)
+            settingsList.push_back({
+                    SingleChildBlurPass(effectManager,
+                                        kKawaseBlurDualFilterV2_QuarterResDownSampleBlurEffect,
+                                        kSrcOnly, /*includeCoordClamp=*/true),
+                    DrawTypeFlags::kNonAAFillRect,
+                    kBlurTargets});
+            settingsList.push_back({
+                    SingleChildBlurPass(effectManager,
+                                        kKawaseBlurDualFilterV2_HalfResDownSampleBlurEffect,
+                                        kSrcOnly, /*includeCoordClamp=*/true),
+                    DrawTypeFlags::kNonAAFillRect,
+                    kBlurTargets});
+            settingsList.push_back({
+                    SingleChildBlurPass(effectManager,
+                                        kKawaseBlurDualFilterV2_UpSampleBlurEffect,
+                                        kSrcAndSrcOver, /*includeCoordClamp=*/true),
+                    DrawTypeFlags::kNonAAFillRect,
+                    kBlurTargets});
+
+            // Yasvara Kaca R8 Zero-Drift Dual-Kawase pyramid passes
+            settingsList.push_back({
+                    SingleChildBlurPass(effectManager,
+                                        kKacaDualFilter_DownSampleEffect,
+                                        kSrcOnly, /*includeCoordClamp=*/false),
+                    DrawTypeFlags::kNonAAFillRect,
+                    kBlurTargets});
+            settingsList.push_back({
+                    SingleChildBlurPass(effectManager,
+                                        kKacaDualFilter_UpSampleEffect,
+                                        kSrcAndSrcOver, /*includeCoordClamp=*/false),
+                    DrawTypeFlags::kNonAAFillRect,
+                    kBlurTargets});
+
+            // Yasvara Kaca Surface composite shaders (Frost & Liquid Glass, opaque & fading)
+            for (bool transparent : { false, true }) {
+                settingsList.push_back({
+                        KacaSurfaceComposite(effectManager, kKacaSurface_FrostEffect, transparent),
+                        kRRectAndNonAARect,
+                        kBlurTargets,
+                        kWithAnalyticClip});
+                settingsList.push_back({
+                        KacaSurfaceComposite(effectManager, kKacaSurface_LiquidGlassEffect,
+                                             transparent),
+                        kRRectAndNonAARect,
+                        kBlurTargets,
+                        kWithAnalyticClip});
+            }
+            break;
         case RenderEngine::BlurAlgorithm::Gaussian:
         case RenderEngine::BlurAlgorithm::Kawase:
-        case RenderEngine::BlurAlgorithm::KawaseDualFilterV2:
             ALOGW("Pipeline precompilation for %s is not yet supported",
                   ftl::enum_string_full(effectManager.getChosenBlurAlgorithm()).c_str());
             break;
@@ -800,7 +913,10 @@ std::vector<PrecompileSettings> chooseBlurPrecompileSettings(RuntimeEffectManage
 
     // Mix effect is used regardless of blurring algorithm (excluding BlurAlgorithm::None).
     if (!settingsList.empty()) {
-        settingsList.push_back({BlurFilterMix(effectManager), kRRectAndNonAARect, kRGBA_1_D});
+        settingsList.push_back({BlurFilterMix(effectManager, /*transparent=*/false),
+                                kRRectAndNonAARect, kBlurTargets, kWithAnalyticClip});
+        settingsList.push_back({BlurFilterMix(effectManager, /*transparent=*/true),
+                                kRRectAndNonAARect, kBlurTargets, kWithAnalyticClip});
     }
     return settingsList;
 }
@@ -1006,6 +1122,15 @@ void GraphitePipelineManager::PrecompilePipelines(
           DrawTypeFlags::kNonAAFillRect,
           kRGBA_1_D,
           kWithAnalyticClip },
+
+        { Builder().hwImg(kSRGB).src(),
+          kRRectAndNonAARect,
+          kRGBA_1_D_SRGB,
+          kWithAnalyticClip },
+
+        { Builder().src().srcOver(),
+          DrawTypeFlags::kAnalyticRRect,
+          kRGBA_1_D_SRGB },
 
         //------------------------------------------------------------------------------------------
         // kBT2020_HLG__UNKNOWN__false__UNKNOWN__Shader
