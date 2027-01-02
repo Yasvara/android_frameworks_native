@@ -104,6 +104,7 @@ private:
     std::atomic<size_t> mPendingTransactionCount = 0;
     ftl::SmallVector<TransactionFilter, 3> mTransactionReadyFilters;
 
+    std::atomic<size_t> mStalledCount{0};
     std::mutex mStalledMutex;
     std::unordered_map<uint64_t /* transactionId */, StalledTransactionInfo> mStalledTransactions
             GUARDED_BY(mStalledMutex);

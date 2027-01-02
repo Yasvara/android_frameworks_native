@@ -277,15 +277,24 @@ void TransactionHandler::onTransactionQueueStalled(uint64_t transactionId,
                                                    StalledTransactionInfo stalledTransactionInfo) {
     std::lock_guard lock{mStalledMutex};
     mStalledTransactions.emplace(transactionId, std::move(stalledTransactionInfo));
+    mStalledCount.store(mStalledTransactions.size(), std::memory_order_release);
 }
 
 void TransactionHandler::removeFromStalledTransactions(uint64_t transactionId) {
+    if (mStalledCount.load(std::memory_order_acquire) == 0) {
+        return;
+    }
     std::lock_guard lock{mStalledMutex};
-    mStalledTransactions.erase(transactionId);
+    if (mStalledTransactions.erase(transactionId) > 0) {
+        mStalledCount.store(mStalledTransactions.size(), std::memory_order_release);
+    }
 }
 
 std::optional<TransactionHandler::StalledTransactionInfo>
 TransactionHandler::getStalledTransactionInfo(pid_t pid) {
+    if (mStalledCount.load(std::memory_order_acquire) == 0) {
+        return std::nullopt;
+    }
     std::lock_guard lock{mStalledMutex};
     for (auto [_, stalledTransactionInfo] : mStalledTransactions) {
         if (pid == stalledTransactionInfo.pid) {
@@ -296,6 +305,9 @@ TransactionHandler::getStalledTransactionInfo(pid_t pid) {
 }
 
 void TransactionHandler::onLayerDestroyed(uint32_t layerId) {
+    if (mStalledCount.load(std::memory_order_acquire) == 0) {
+        return;
+    }
     std::lock_guard lock{mStalledMutex};
     for (auto it = mStalledTransactions.begin(); it != mStalledTransactions.end();) {
         if (it->second.layerId == layerId) {
@@ -304,6 +316,7 @@ void TransactionHandler::onLayerDestroyed(uint32_t layerId) {
             it++;
         }
     }
+    mStalledCount.store(mStalledTransactions.size(), std::memory_order_release);
 }
 
 } // namespace android::surfaceflinger::frontend

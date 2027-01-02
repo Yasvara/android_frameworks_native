@@ -101,7 +101,7 @@ VSyncPredictor::ValidationResult VSyncPredictor::validate(nsecs_t timestamp) con
 
     const auto period = idealPeriod();
     const auto aValidTimestamp = mTimestamps[mLastTimestampIndex];
-    const auto percent = (timestamp - aValidTimestamp) % period * kMaxPercent / period;
+    const auto percent = (std::abs(timestamp - aValidTimestamp) % period) * kMaxPercent / period;
     if (percent >= kOutlierTolerancePercent &&
         percent <= (kMaxPercent - kOutlierTolerancePercent)) {
         SFTRACE_FORMAT_INSTANT("timestamp not aligned with model. aValidTimestamp %.2fms ago"

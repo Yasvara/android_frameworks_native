@@ -321,6 +321,7 @@ void ShaderCache::onGaneshVkFrameFlushed(GrDirectContext* context) {
 }
 
 void ShaderCache::onGraphiteVkFrameFlushed(std::shared_ptr<skgpu::graphite::Context> context) {
+    static constexpr auto kMinPipelineCacheStoreInterval = std::chrono::seconds(10);
     {
         mMutex.lock_shared();
         if (!mInitialized) {
@@ -329,6 +330,12 @@ void ShaderCache::onGraphiteVkFrameFlushed(std::shared_ptr<skgpu::graphite::Cont
         }
         mMutex.unlock_shared();
     }
+    const auto now = std::chrono::steady_clock::now();
+    if (mLastPipelineCacheStoreTime.time_since_epoch().count() != 0 &&
+        (now - mLastPipelineCacheStoreTime) < kMinPipelineCacheStoreInterval) {
+        return;
+    }
+    mLastPipelineCacheStoreTime = now;
     context->syncPipelineData(maxValueSize);
 }
 

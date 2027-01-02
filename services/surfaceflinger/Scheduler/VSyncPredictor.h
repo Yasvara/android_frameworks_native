@@ -84,8 +84,9 @@ public:
 
     bool isCurrentMode(const ftl::NonNull<DisplayModePtr>& modePtr) const EXCLUDES(mMutex) {
         std::lock_guard lock(mMutex);
+        const auto ideal = mDisplayModePtr->getVsyncRate().getPeriodNsecs();
         return mDisplayModePtr->getId() == modePtr->getId() &&
-                mDisplayModePtr->getVsyncRate().getPeriodNsecs() == mActiveModel.slope;
+                std::abs(ideal - mActiveModel.slope) < (ideal / 20);
     }
 
     void setRenderRate(Fps, bool applyImmediately, std::vector<FrameRateOverride>) final

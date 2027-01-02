@@ -246,11 +246,13 @@ base::expected<base::unique_fd, status_t> GraphiteVkRenderEngine::flushAndSubmit
     // subsequent incremental changes can be correlated against trace slices. Always trace stats for
     // both contexts (if supported), as unfreed remnants of e.g. past protected usage may still be
     // contributing to memory usage.
-    mUnprotectedPipelineCallbackHandler->traceAllUsageStats();
-    mProtectedPipelineCallbackHandler->traceAllUsageStats();
-    getVulkanDevice(/*protectedContext=*/false).traceMemoryStats();
-    if (supportsProtectedContent()) {
-        getVulkanDevice(/*protectedContext=*/true).traceMemoryStats();
+    if (SFTRACE_ENABLED()) {
+        mUnprotectedPipelineCallbackHandler->traceAllUsageStats();
+        mProtectedPipelineCallbackHandler->traceAllUsageStats();
+        getVulkanDevice(/*protectedContext=*/false).traceMemoryStats();
+        if (supportsProtectedContent()) {
+            getVulkanDevice(/*protectedContext=*/true).traceMemoryStats();
+        }
     }
 
     // Minimal Recording setup. Required even if there are no incoming semaphores to wait on, and if
@@ -264,26 +266,26 @@ base::expected<base::unique_fd, status_t> GraphiteVkRenderEngine::flushAndSubmit
     VkSemaphore vkSignalSemaphore = vulkanDevice.createExportableSemaphore();
     auto backendSignalSemaphore = graphite::BackendSemaphores::MakeVulkan(vkSignalSemaphore);
 
-    // Collect all Vk semaphores that DestroySemaphoreInfo needs to own and delete after GPU work.
+    // Collect wait Vk semaphores that DestroySemaphoreInfo needs to destroy after GPU work;
+    // the exportable signal semaphore is tracked separately so it can be recycled into the pool.
     std::vector<VkSemaphore> vkSemaphoresToCleanUp;
-    if (vkSignalSemaphore != VK_NULL_HANDLE) {
-        vkSemaphoresToCleanUp.push_back(vkSignalSemaphore);
-    }
     for (auto backendWaitSemaphore : mStagedWaitSemaphores) {
         vkSemaphoresToCleanUp.push_back(
             graphite::BackendSemaphores::GetVkSemaphore(backendWaitSemaphore));
     }
 
     DestroySemaphoreInfo* destroySemaphoreInfo = nullptr;
-    if (vkSemaphoresToCleanUp.size() > 0) {
+    if (vkSignalSemaphore != VK_NULL_HANDLE || vkSemaphoresToCleanUp.size() > 0) {
         destroySemaphoreInfo =
                 new DestroySemaphoreInfo(vulkanDevice, std::move(vkSemaphoresToCleanUp),
-                                         outputName);
+                                         outputName, vkSignalSemaphore);
 
         insertInfo.fNumWaitSemaphores = mStagedWaitSemaphores.size();
         insertInfo.fWaitSemaphores = mStagedWaitSemaphores.data();
-        insertInfo.fNumSignalSemaphores = 1;
-        insertInfo.fSignalSemaphores = &backendSignalSemaphore;
+        if (vkSignalSemaphore != VK_NULL_HANDLE) {
+            insertInfo.fNumSignalSemaphores = 1;
+            insertInfo.fSignalSemaphores = &backendSignalSemaphore;
+        }
 
         if (SFTRACE_ENABLED() && mEnableGpuStats) {
             insertInfo.fGpuStatsFlags = skgpu::GpuStatsFlags::kElapsedTime |
@@ -320,6 +322,10 @@ base::expected<base::unique_fd, status_t> GraphiteVkRenderEngine::flushAndSubmit
 
     if (vkSignalSemaphore != VK_NULL_HANDLE) {
         drawFenceFd->reset(vulkanDevice.exportSemaphoreSyncFd(vkSignalSemaphore));
+        if (submitted && drawFenceFd.has_value() && drawFenceFd->get() >= 0 &&
+            destroySemaphoreInfo) {
+            destroySemaphoreInfo->markSignalRecyclable();
+        }
     }
     // Now that drawFenceFd has been created, we can delete RE's reference to this semaphore, as
     // another reference is still held until fFinishedProc is called after completion of GPU work.

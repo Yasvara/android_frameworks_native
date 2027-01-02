@@ -88,7 +88,8 @@ std::shared_ptr<renderengine::ExternalTexture> TexturePool::genTexture() {
                                                   static_cast<uint64_t>(
                                                           GraphicBuffer::USAGE_HW_RENDER |
                                                           GraphicBuffer::USAGE_HW_COMPOSER |
-                                                          GraphicBuffer::USAGE_HW_TEXTURE),
+                                                          GraphicBuffer::USAGE_HW_TEXTURE) |
+                                                          (1ULL << 28), // GRALLOC_USAGE_PRIVATE_ALLOC_UBWC
                                                   "Planner"),
                                      mRenderEngine,
                                      renderengine::impl::ExternalTexture::Usage::READABLE |

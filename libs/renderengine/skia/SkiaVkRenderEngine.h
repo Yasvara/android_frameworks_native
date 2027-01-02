@@ -48,9 +48,11 @@ public:
         DestroySemaphoreInfo& operator=(DestroySemaphoreInfo&&) = delete;
 
         DestroySemaphoreInfo(VulkanDevice& vulkanDevice, std::vector<VkSemaphore> semaphores,
-                             const std::string& outputName)
+                             const std::string& outputName,
+                             VkSemaphore exportableSignalSemaphore = VK_NULL_HANDLE)
               : mVulkanDevice(vulkanDevice),
                 mSemaphores(std::move(semaphores)),
+                mExportableSignalSemaphore(exportableSignalSemaphore),
                 mOutputName(outputName) {}
         DestroySemaphoreInfo(VulkanDevice& vulkanDevice, VkSemaphore semaphore,
                              const std::string& outputName)
@@ -59,9 +61,18 @@ public:
 
         const std::string& getOutputName() const { return mOutputName; }
 
+        void markSignalRecyclable() { mSignalRecyclable = true; }
+
         void unref() {
             --mRefs;
             if (!mRefs) {
+                if (mExportableSignalSemaphore != VK_NULL_HANDLE) {
+                    if (mSignalRecyclable) {
+                        mVulkanDevice.releaseExportableSemaphore(mExportableSignalSemaphore);
+                    } else {
+                        mVulkanDevice.destroySemaphore(mExportableSignalSemaphore);
+                    }
+                }
                 for (VkSemaphore semaphore : mSemaphores) {
                     mVulkanDevice.destroySemaphore(semaphore);
                 }
@@ -74,6 +85,8 @@ public:
 
         VulkanDevice& mVulkanDevice;
         std::vector<VkSemaphore> mSemaphores;
+        VkSemaphore mExportableSignalSemaphore = VK_NULL_HANDLE;
+        bool mSignalRecyclable = false;
         std::string mOutputName;
         // We need to make sure we don't delete the VkSemaphore until it is done being used by both
         // Skia (including by the GPU) and inside SkiaVkRenderEngine. So we always start with two
