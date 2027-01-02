@@ -1313,6 +1313,149 @@ impl InstalldNativeService {
         }
         res
     }
+
+    fn create_app_data_inner(&self, args: &CreateAppDataArgs) -> BinderResult<CreateAppDataResult> {
+        let u = enforce_valid_user(args.userId)?;
+        let uuid = args.uuid.as_deref();
+        if let Err(st) = check_uuid(uuid).and_then(|_| check_pkg(&args.packageName)) {
+            return Ok(CreateAppDataResult {
+                ceDataInode: -1,
+                deDataInode: -1,
+                pccCeDataInode: -1,
+                pccDeDataInode: -1,
+                exceptionCode: st.exception_code() as i32,
+                exceptionMessage: st.get_description(),
+            });
+        }
+        let ul = self.locks.user_lock(u);
+        let _ur = ul.read().unwrap_or_else(|e| e.into_inner());
+        let pl = self.locks.pkg_lock(&args.packageName);
+        let _pg = pl.lock().unwrap_or_else(|e| e.into_inner());
+
+        match self.create_app_data_locked(
+            uuid,
+            &args.packageName,
+            u,
+            args.flags,
+            args.appId,
+            args.previousAppId,
+            &args.seInfo,
+            args.targetSdkVersion,
+            args.pccId,
+            args.previousPccId,
+        ) {
+            Ok((ce, de, pcc_ce, pcc_de)) => Ok(CreateAppDataResult {
+                ceDataInode: ce,
+                deDataInode: de,
+                pccCeDataInode: pcc_ce,
+                pccDeDataInode: pcc_de,
+                exceptionCode: 0,
+                exceptionMessage: String::new(),
+            }),
+            Err(st) => Ok(CreateAppDataResult {
+                ceDataInode: -1,
+                deDataInode: -1,
+                pccCeDataInode: -1,
+                pccDeDataInode: -1,
+                exceptionCode: st.exception_code() as i32,
+                exceptionMessage: st.get_description(),
+            }),
+        }
+    }
+}
+
+fn fixup_single_pkg_dir(pkg_path: &Path, force: bool) {
+    let Ok(pkg_meta) = fs::symlink_metadata(pkg_path) else {
+        return;
+    };
+    if !pkg_meta.is_dir() {
+        return;
+    }
+    let pkg_uid = pkg_meta.uid();
+    let cache_gid = multiuser_get_cache_gid(
+        multiuser_get_user_id(pkg_uid),
+        multiuser_get_app_id(pkg_uid),
+    )
+    .unwrap_or(pkg_uid);
+
+    let mut inode_cache = 0u64;
+    let mut inode_code_cache = 0u64;
+    if let Ok(cpath) = CString::new(pkg_path.to_string_lossy().as_bytes()) {
+        let mut raw = 0u64;
+        if unsafe {
+            libc::getxattr(
+                cpath.as_ptr(),
+                K_XATTR_INODE_CACHE.as_ptr().cast::<c_char>(),
+                (&mut raw as *mut u64).cast::<c_void>(),
+                8,
+            )
+        } == 8
+        {
+            inode_cache = raw;
+        }
+        if unsafe {
+            libc::getxattr(
+                cpath.as_ptr(),
+                K_XATTR_INODE_CODE_CACHE.as_ptr().cast::<c_char>(),
+                (&mut raw as *mut u64).cast::<c_void>(),
+                8,
+            )
+        } == 8
+        {
+            inode_code_cache = raw;
+        }
+    }
+
+    let Ok(children) = fs::read_dir(pkg_path) else {
+        return;
+    };
+    let mut stack: Vec<(PathBuf, u32)> = Vec::new();
+    for ch in children.flatten() {
+        let cp = ch.path();
+        let Ok(cm) = fs::symlink_metadata(&cp) else {
+            continue;
+        };
+        let name = ch.file_name();
+        let n = name.to_string_lossy();
+        let expected_gid = if cm.ino() == inode_cache
+            || cm.ino() == inode_code_cache
+            || n == "cache"
+            || n == "code_cache"
+        {
+            cache_gid
+        } else {
+            pkg_uid
+        };
+        stack.push((cp, expected_gid));
+    }
+
+    while let Some((cur, expected_gid)) = stack.pop() {
+        let Ok(m) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        let actual_gid = m.gid();
+        if actual_gid == expected_gid {
+            if !force {
+                continue;
+            }
+        } else if actual_gid == pkg_uid || actual_gid == cache_gid {
+            if let Ok(cpath) = CString::new(cur.to_string_lossy().as_bytes()) {
+                if m.is_dir() && expected_gid == cache_gid {
+                    let _ = unsafe { libc::chmod(cpath.as_ptr(), 0o2771) };
+                }
+                let _ = unsafe { libc::lchown(cpath.as_ptr(), u32::MAX, expected_gid) };
+            }
+        } else if !force {
+            continue;
+        }
+        if m.is_dir() {
+            if let Ok(rd) = fs::read_dir(&cur) {
+                for e in rd.flatten() {
+                    stack.push((e.path(), expected_gid));
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1757,52 +1900,7 @@ impl IInstalld for InstalldNativeService {
 
     fn createAppData(&self, args: &CreateAppDataArgs) -> BinderResult<CreateAppDataResult> {
         enforce_uid(AID_SYSTEM)?;
-        let u = enforce_valid_user(args.userId)?;
-        let uuid = args.uuid.as_deref();
-        if let Err(st) = check_uuid(uuid).and_then(|_| check_pkg(&args.packageName)) {
-            return Ok(CreateAppDataResult {
-                ceDataInode: -1,
-                deDataInode: -1,
-                pccCeDataInode: -1,
-                pccDeDataInode: -1,
-                exceptionCode: st.exception_code() as i32,
-                exceptionMessage: st.get_description(),
-            });
-        }
-        let ul = self.locks.user_lock(u);
-        let _ur = ul.read().unwrap_or_else(|e| e.into_inner());
-        let pl = self.locks.pkg_lock(&args.packageName);
-        let _pg = pl.lock().unwrap_or_else(|e| e.into_inner());
-
-        match self.create_app_data_locked(
-            uuid,
-            &args.packageName,
-            u,
-            args.flags,
-            args.appId,
-            args.previousAppId,
-            &args.seInfo,
-            args.targetSdkVersion,
-            args.pccId,
-            args.previousPccId,
-        ) {
-            Ok((ce, de, pcc_ce, pcc_de)) => Ok(CreateAppDataResult {
-                ceDataInode: ce,
-                deDataInode: de,
-                pccCeDataInode: pcc_ce,
-                pccDeDataInode: pcc_de,
-                exceptionCode: 0,
-                exceptionMessage: String::new(),
-            }),
-            Err(st) => Ok(CreateAppDataResult {
-                ceDataInode: -1,
-                deDataInode: -1,
-                pccCeDataInode: -1,
-                pccDeDataInode: -1,
-                exceptionCode: st.exception_code() as i32,
-                exceptionMessage: st.get_description(),
-            }),
-        }
+        self.create_app_data_inner(args)
     }
 
     fn createAppDataBatched(
@@ -1813,11 +1911,38 @@ impl IInstalld for InstalldNativeService {
         for a in args {
             enforce_valid_user(a.userId)?;
         }
-        let mut results = Vec::with_capacity(args.len());
-        for a in args {
-            results.push(self.createAppData(a)?);
+        if args.len() < 8 {
+            let mut results = Vec::with_capacity(args.len());
+            for a in args {
+                results.push(self.create_app_data_inner(a)?);
+            }
+            return Ok(results);
         }
-        Ok(results)
+
+        const MAX_WORKERS: usize = 6;
+        let num_workers = args.len().min(MAX_WORKERS);
+        let chunk_size = (args.len() + num_workers - 1) / num_workers;
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_workers);
+            for chunk in args.chunks(chunk_size) {
+                handles.push(s.spawn(move || -> BinderResult<Vec<CreateAppDataResult>> {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for a in chunk {
+                        out.push(self.create_app_data_inner(a)?);
+                    }
+                    Ok(out)
+                }));
+            }
+            let mut results = Vec::with_capacity(args.len());
+            for h in handles {
+                let chunk_res = h
+                    .join()
+                    .map_err(|_| err_state("createAppDataBatched worker panicked"))??;
+                results.extend(chunk_res);
+            }
+            Ok(results)
+        })
     }
 
     fn reconcileSdkData(&self, args: &ReconcileSdkDataArgs) -> BinderResult<()> {
@@ -2098,6 +2223,7 @@ impl IInstalld for InstalldNativeService {
         for user_id in get_known_users(uuid) {
             let ul = self.locks.user_lock(user_id);
             let _uw = ul.write().unwrap_or_else(|e| e.into_inner());
+            let mut pkg_paths: Vec<PathBuf> = Vec::new();
             for root_str in [
                 create_data_user_ce_path(uuid, user_id),
                 create_data_user_de_path(uuid, user_id),
@@ -2106,99 +2232,27 @@ impl IInstalld for InstalldNativeService {
                     continue;
                 };
                 for pkg_ent in pkg_rd.flatten() {
-                    let pkg_path = pkg_ent.path();
-                    let Ok(pkg_meta) = fs::symlink_metadata(&pkg_path) else {
-                        continue;
-                    };
-                    if !pkg_meta.is_dir() {
-                        continue;
-                    }
-                    let pkg_uid = pkg_meta.uid();
-                    let cache_gid = multiuser_get_cache_gid(
-                        multiuser_get_user_id(pkg_uid),
-                        multiuser_get_app_id(pkg_uid),
-                    )
-                    .unwrap_or(pkg_uid);
-
-                    let mut inode_cache = 0u64;
-                    let mut inode_code_cache = 0u64;
-                    if let Ok(cpath) = CString::new(pkg_path.to_string_lossy().as_bytes()) {
-                        let mut raw = 0u64;
-                        if unsafe {
-                            libc::getxattr(
-                                cpath.as_ptr(),
-                                K_XATTR_INODE_CACHE.as_ptr().cast::<c_char>(),
-                                (&mut raw as *mut u64).cast::<c_void>(),
-                                8,
-                            )
-                        } == 8
-                        {
-                            inode_cache = raw;
-                        }
-                        if unsafe {
-                            libc::getxattr(
-                                cpath.as_ptr(),
-                                K_XATTR_INODE_CODE_CACHE.as_ptr().cast::<c_char>(),
-                                (&mut raw as *mut u64).cast::<c_void>(),
-                                8,
-                            )
-                        } == 8
-                        {
-                            inode_code_cache = raw;
-                        }
-                    }
-
-                    let Ok(children) = fs::read_dir(&pkg_path) else {
-                        continue;
-                    };
-                    let mut stack: Vec<(PathBuf, u32)> = Vec::new();
-                    for ch in children.flatten() {
-                        let cp = ch.path();
-                        let Ok(cm) = fs::symlink_metadata(&cp) else {
-                            continue;
-                        };
-                        let name = ch.file_name();
-                        let n = name.to_string_lossy();
-                        let expected_gid = if cm.ino() == inode_cache
-                            || cm.ino() == inode_code_cache
-                            || n == "cache"
-                            || n == "code_cache"
-                        {
-                            cache_gid
-                        } else {
-                            pkg_uid
-                        };
-                        stack.push((cp, expected_gid));
-                    }
-
-                    while let Some((cur, expected_gid)) = stack.pop() {
-                        let Ok(m) = fs::symlink_metadata(&cur) else {
-                            continue;
-                        };
-                        let actual_gid = m.gid();
-                        if actual_gid == expected_gid {
-                            if !force {
-                                continue;
-                            }
-                        } else if actual_gid == pkg_uid || actual_gid == cache_gid {
-                            if let Ok(cpath) = CString::new(cur.to_string_lossy().as_bytes()) {
-                                if m.is_dir() && expected_gid == cache_gid {
-                                    let _ = unsafe { libc::chmod(cpath.as_ptr(), 0o2771) };
-                                }
-                                let _ = unsafe { libc::lchown(cpath.as_ptr(), u32::MAX, expected_gid) };
-                            }
-                        } else if !force {
-                            continue;
-                        }
-                        if m.is_dir() {
-                            if let Ok(rd) = fs::read_dir(&cur) {
-                                for e in rd.flatten() {
-                                    stack.push((e.path(), expected_gid));
-                                }
-                            }
-                        }
-                    }
+                    pkg_paths.push(pkg_ent.path());
                 }
+            }
+
+            if pkg_paths.len() < 8 {
+                for pkg_path in &pkg_paths {
+                    fixup_single_pkg_dir(pkg_path, force);
+                }
+            } else {
+                const MAX_WORKERS: usize = 6;
+                let num_workers = pkg_paths.len().min(MAX_WORKERS);
+                let chunk_size = (pkg_paths.len() + num_workers - 1) / num_workers;
+                std::thread::scope(|s| {
+                    for chunk in pkg_paths.chunks(chunk_size) {
+                        s.spawn(move || {
+                            for pkg_path in chunk {
+                                fixup_single_pkg_dir(pkg_path, force);
+                            }
+                        });
+                    }
+                });
             }
         }
         Ok(())

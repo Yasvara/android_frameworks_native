@@ -14,7 +14,7 @@ use crate::paths::{
     copy_dir_files_simple, delete_dir_contents_compat, ensure_config_user_dirs, globals,
     init_globals, multiuser_get_uid, read_atomic_int, write_atomic_int, AID_SYSTEM,
 };
-use crate::selinux_ffi::{init_selinux, log_error, log_info};
+use crate::selinux_ffi::{get_sysprop, init_selinux, log_error, log_info};
 use crate::service::InstalldNativeService;
 
 pub const SERVICE_NAME: &str = "installd";
@@ -120,7 +120,87 @@ pub fn run_daemon() {
 
     ProcessState::set_thread_pool_max_thread_count(15);
     ProcessState::start_thread_pool();
+    spawn_boot_prewarm();
     ProcessState::join_thread_pool();
 
     log_info("installd shutting down");
+}
+
+/// Asynchronous UFS page-cache pre-warmer for cold boot.
+/// Queues kernel readahead (`POSIX_FADV_WILLNEED`) at `IOPRIO_CLASS_IDLE` + `nice +10`
+/// across 4 worker threads in two staggered waves so page faults hit warm RAM for
+/// `zygote64`, `system_server`, and `SystemUI` without contending with early HAL/ADSP init.
+fn spawn_boot_prewarm() {
+    if get_sysprop("sys.boot_completed") == "1" {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("boot_prewarm".into())
+        .spawn(|| {
+            use std::ffi::CString;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::time::{Duration, Instant};
+
+            // (path, max_bytes: 0 = whole file)
+            const WAVE1: &[(&str, libc::off_t)] = &[
+                ("/system/framework/arm64/boot-framework.art", 0),
+                ("/system/framework/arm64/boot-framework.oat", 0),
+                ("/system/framework/boot-framework.vdex", 0),
+                ("/system/framework/framework-res.apk", 0),
+                ("/system/framework/arm64/boot-core-icu4j.art", 0),
+                ("/system/framework/arm64/boot-core-icu4j.oat", 0),
+                ("/system/framework/arm64/boot-core-libart.art", 0),
+                ("/system/framework/arm64/boot-core-libart.oat", 0),
+                ("/system/framework/oat/arm64/services.art", 0),
+                ("/system/framework/oat/arm64/services.vdex", 0),
+                ("/system/framework/oat/arm64/services.odex", 16 * 1024 * 1024),
+            ];
+            const WAVE2: &[(&str, libc::off_t)] = &[
+                ("/apex/com.android.wifi/javalib/service-wifi.jar", 0),
+                ("/apex/com.android.tethering/javalib/service-connectivity.jar", 0),
+                ("/system_ext/priv-app/SystemUI/oat/arm64/SystemUI.vdex", 0),
+                ("/system_ext/priv-app/SystemUI/oat/arm64/SystemUI.odex", 16 * 1024 * 1024),
+                ("/system_ext/priv-app/SystemUI/SystemUI.apk", 12 * 1024 * 1024),
+            ];
+
+            fn prewarm_wave(items: &[(&str, libc::off_t)], ok_count: &AtomicUsize) {
+                const WORKERS: usize = 4;
+                let chunk_size = (items.len() + WORKERS - 1) / WORKERS;
+                std::thread::scope(|s| {
+                    for chunk in items.chunks(chunk_size) {
+                        s.spawn(move || {
+                            unsafe {
+                                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                                // IOPRIO_WHO_PROCESS = 1, IOPRIO_CLASS_IDLE = 3 << 13
+                                libc::syscall(libc::SYS_ioprio_set, 1i32, 0i32, 3i32 << 13);
+                            }
+                            for &(p, len) in chunk {
+                                let Ok(cp) = CString::new(p) else { continue };
+                                let fd = unsafe {
+                                    libc::open(cp.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC)
+                                };
+                                if fd >= 0 {
+                                    unsafe {
+                                        libc::posix_fadvise(fd, 0, len, libc::POSIX_FADV_WILLNEED);
+                                        libc::close(fd);
+                                    }
+                                    ok_count.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+
+            let t0 = Instant::now();
+            let count = AtomicUsize::new(0);
+            prewarm_wave(WAVE1, &count);
+            std::thread::sleep(Duration::from_millis(400));
+            prewarm_wave(WAVE2, &count);
+            log_info(&format!(
+                "boot_prewarm: queued {} files in {}ms",
+                count.load(Ordering::Relaxed),
+                t0.elapsed().as_millis()
+            ));
+        });
 }
